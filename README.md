@@ -1,1 +1,202 @@
-# New-engine-
+# Victorious AI Studio
+
+A self-hosted AI gateway and dashboard: one OpenAI-compatible API for multiple authorized AI providers, with automatic failover, encrypted credentials, persistent task state, and a checkpointed relay path.
+
+**Recommended first deployment:** Cloudflare Workers + Cloudflare Queues + Neon PostgreSQL. Hono keeps the API portable; the same codebase can also run as a Node service on Render. The admin console is a React/Vite app styled to follow the supplied Victorious AI Studio dashboard reference.
+
+> This repository is the application code. You still need to create a Neon database, configure hosting secrets, and supply your own authorized provider keys. Never send secrets in chat or commit them to Git.
+
+## What is included
+
+- Hono + TypeScript gateway with `GET /v1/models`, `POST /v1/chat/completions`, and persistent `POST /v1/tasks` routes.
+- OpenAI-compatible provider adapter for Groq, Cerebras, Mistral, NVIDIA NIM, SambaNova, OpenRouter, and other compatible endpoints, plus a native Gemini adapter.
+- Dynamic provider/model registry. You choose the exact models available on your own accounts; the application does not assume a model is free or that separate model quotas are independent.
+- Automatic routing and failover on rate limits, provider errors, timeouts, and outages. Model-specific 429 cooldowns do not unnecessarily disable other models on that provider.
+- Task checkpoints and bounded relay continuation when a task ends with `finish_reason: "length"`. This passes application-level progress to another provider; it does **not** resume another model's hidden token state.
+- AES-256-GCM encrypted provider credentials; high-entropy Victorious client keys are SHA-256 hashed and revealed only once.
+- Admin password login with a signed, HTTP-only session cookie.
+- Neon/PostgreSQL persistence for provider configuration, clients, requests, usage, tasks, attempts, checkpoints, activity, and audit records.
+- Per-client request-per-minute, daily-token, and monthly-token guardrails. Only connections explicitly marked as an authorized free-tier connection are eligible for routing.
+- Interactive dark dashboard: endpoint copy bar, provider/model management, connection tests, task playground, active tasks, event feed, usage view, and Fire Counsel integration snippet.
+- Cloudflare Worker/Queue/Cron configuration and a Render Node deployment blueprint.
+
+## Local development
+
+### Requirements
+
+- Node.js **22.18+** and npm 10+
+- A Neon PostgreSQL database (free or paid plan, created by you)
+- At least one authorized provider API key before trying inference
+
+### Set up
+
+```bash
+npm install
+cp .env.example .env
+```
+
+Set the following in `.env`:
+
+- `DATABASE_URL`: Neon PostgreSQL connection string (use TLS/`sslmode=require`).
+- `ADMIN_PASSWORD`: a strong, unique dashboard password.
+- `ADMIN_SESSION_SECRET`: random signing secret, at least 32 bytes of entropy.
+- `CREDENTIAL_ENCRYPTION_KEY`: exactly 32 random bytes, encoded as 64 hex characters or base64. Keep this stable and backed up; rotating it requires re-encrypting stored provider credentials.
+- `PORT=8787` and `NODE_ENV=development` are suitable for local use.
+
+Generate secrets locally, for example:
+
+```bash
+openssl rand -hex 32
+openssl rand -base64 48
+```
+
+Use a different random value for the encryption key and session secret. Do not paste the values into chat.
+
+Apply the initial PostgreSQL schema:
+
+```bash
+npm run db:migrate
+```
+
+Run the API and dashboard in separate terminals:
+
+```bash
+npm run dev:api
+npm run dev:web
+```
+
+Open the Vite dashboard at `http://localhost:5173`. It proxies `/admin`, `/v1`, and `/health` to the local Hono API on port 8787. Sign in with `ADMIN_PASSWORD`, add a provider, test it, then create a Victorious API key under **API Access**.
+
+## Cloudflare deployment (recommended)
+
+Cloudflare is the recommended first host for this project because the Worker can serve the dashboard/API without an always-on VM, and Queues plus a scheduled recovery sweep give tasks a durable delivery path. Neon remains the PostgreSQL system of record.
+
+1. Build the static dashboard and API bundle from the repository root:
+
+   ```bash
+   npm ci
+   npm run build
+   ```
+
+2. Sign in to Cloudflare Wrangler and create the configured queues:
+
+   ```bash
+   npx wrangler login
+   npx wrangler queues create vstudio-tasks
+   npx wrangler queues create vstudio-tasks-dead-letter
+   ```
+
+3. Add secrets from `apps/api` (the values are prompted for and are not stored in source):
+
+   ```bash
+   cd apps/api
+   npx wrangler secret put DATABASE_URL
+   npx wrangler secret put ADMIN_PASSWORD
+   npx wrangler secret put ADMIN_SESSION_SECRET
+   npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
+   ```
+
+4. Deploy from the repository root:
+
+   ```bash
+   cd ../..
+   npm run deploy:cloudflare
+   ```
+
+   `apps/api/wrangler.toml` binds the Worker to the built dashboard assets, the `vstudio-tasks` queue, a dead-letter queue, and a five-minute recovery cron. Review the Wrangler plan limits and queue configuration for your account before public launch.
+
+5. Visit the deployed Worker URL and sign in. Add provider credentials through the dashboard; never put upstream provider keys in a `wrangler.toml` vars block.
+
+## Render deployment
+
+`render.yaml` describes the Node/Hono service and health check. Create the Render service from the blueprint, set the same secrets in Render's environment settings, and ensure the Neon schema has been migrated. The Node server serves the built Vite dashboard from the same origin and starts a PostgreSQL-backed task recovery poller. A free web service may sleep while idle, so Cloudflare Queues are the preferred durable task path for work that must progress independently of incoming requests.
+
+For a manual Render setup, use:
+
+- Build: `npm ci --include=dev && npm run build`
+- Start: `npm run start --workspace @vstudio/api`
+- Health check: `/health`
+- Environment: `DATABASE_URL`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`, `CORS_ORIGINS=*`
+
+## Docker
+
+Build and run the Node deployment image (supply secrets through your container platform, not the image):
+
+```bash
+docker build -t victorious-ai-studio .
+docker run --rm -p 8787:8787 \
+  -e DATABASE_URL="$DATABASE_URL" \
+  -e ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+  -e ADMIN_SESSION_SECRET="$ADMIN_SESSION_SECRET" \
+  -e CREDENTIAL_ENCRYPTION_KEY="$CREDENTIAL_ENCRYPTION_KEY" \
+  victorious-ai-studio
+```
+
+Apply the PostgreSQL migration from the repository before using the container (`npm run db:migrate` with `DATABASE_URL` set). The container serves the dashboard and API from the same origin.
+
+## Connect Fire Counsel
+
+Create a client key in **API Access** and store it only in Fire Counsel's server-side secret manager. Configure:
+
+```env
+AI_BASE_URL=https://YOUR-STUDIO-HOST/v1
+AI_API_KEY=YOUR_VICTORIOUS_CLIENT_KEY
+AI_DEFAULT_MODEL=auto
+AI_TASK_MODE=automatic_failover
+```
+
+OpenAI SDK example:
+
+```ts
+import OpenAI from 'openai';
+
+const ai = new OpenAI({
+  baseURL: process.env.AI_BASE_URL,
+  apiKey: process.env.AI_API_KEY,
+});
+
+const answer = await ai.chat.completions.create({
+  model: process.env.AI_DEFAULT_MODEL ?? 'auto',
+  messages: [{ role: 'user', content: 'Summarize the supplied research notes.' }],
+});
+```
+
+For long or resumable work, use the task API and poll its task ID:
+
+```bash
+curl -X POST "$AI_BASE_URL/tasks" \
+  -H "Authorization: Bearer $AI_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: research-2026-001' \
+  -d '{"model":"auto","prompt":"Draft a research summary from the supplied materials."}'
+
+curl "$AI_BASE_URL/tasks/TASK_ID" -H "Authorization: Bearer $AI_API_KEY"
+```
+
+`$AI_BASE_URL` above is the `/v1` base, so the task route resolves to `/v1/tasks`. Keep Fire Counsel's legal database-first research policy and source verification in Fire Counsel; this gateway only routes inference.
+
+## Provider setup
+
+The admin UI includes convenient presets for common services, but exact free-tier access, model identifiers, rate limits, and terms can change. Select the adapter and enter the model IDs available on the account you control. Use **OpenAI-compatible API** for compatible endpoints (including custom/free APIs not listed in the presets) or **Google Gemini API** for Gemini's native API. Adding another provider family requires implementing the small `ProviderAdapter` interface in `apps/api/src/providers/`.
+
+The router only considers connections marked **Authorized free-tier connection**. Unchecked connections are intentionally excluded. The software does not cycle accounts, bypass quotas, or decide that a provider/model is free on your behalf; configure only keys and usage permitted by the provider's current terms.
+
+## API behavior and important limits
+
+- `POST /v1/chat/completions` accepts text `messages`, `model`, `temperature`, `max_tokens`, and `stream`. `stream: true` returns SSE framing after a complete provider response has been buffered. This deliberately avoids mixing partial output from different providers; it is not token-by-token upstream streaming yet.
+- `POST /v1/tasks` returns a persistent task record. Poll `GET /v1/tasks/:id`; inspect `GET /v1/tasks/:id/events`; resume recoverable work with `POST /v1/tasks/:id/resume`; cancel with `POST /v1/tasks/:id/cancel`.
+- Provider failover is attempted before a response is emitted. Safety refusals stop failover. 429 cooldowns apply to the specific model; upstream 5xx/timeouts cool down the provider connection.
+- A task can hand off at most four times. Checkpoints preserve completed text and provider attempt history. A different model may still repeat part of a sentence, so output should be reviewed for high-stakes use.
+- Text chat is implemented first. Image inputs, provider-native token streaming, embeddings, tool/function calling, user registration, and multi-tenant admin roles are not part of this initial MVP.
+- A successful health check confirms the process is responding; configure a real Neon database before using protected routes.
+
+## Commands
+
+```bash
+npm run typecheck
+npm test
+npm run build
+npm run db:migrate
+```
+
+See [Architecture](docs/ARCHITECTURE.md) and [Security notes](docs/SECURITY.md) for more detail.

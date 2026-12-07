@@ -1,0 +1,525 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, BookOpen, Check, CheckCircle2,
+  ChevronDown, ChevronRight, CircleHelp, Clock3, Copy, Cpu, Database, Eye, EyeOff, FileKey2,
+  Flame, FolderKanban, Gauge, Gift, GitBranch, Globe2, Home, KeyRound, LoaderCircle, LockKeyhole,
+  LogOut, Menu, MoreHorizontal, Network, Plus, RefreshCw, Rocket, Search, Send, Settings,
+  ShieldCheck, Sparkles, TerminalSquare, Trash2, TriangleAlert, X, Zap,
+} from 'lucide-react';
+import { api, ApiError } from './lib/api';
+import type { ApiClient, Provider, StudioEvent, StudioTask, Summary, TaskDetails } from './types';
+
+type Page = 'dashboard' | 'providers' | 'tasks' | 'api' | 'settings';
+
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value);
+}
+
+function formatTime(value: string | null | undefined): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(date);
+}
+
+function prettyStatus(value: string): string {
+  return value.toLowerCase().replaceAll('_', ' ').replace(/\b\w/gu, (letter) => letter.toUpperCase());
+}
+
+function StatusPill({ status }: { status: string }) {
+  const tone = status.toLowerCase();
+  const kind = ['completed', 'healthy', 'success', 'active'].includes(tone) ? 'success'
+    : ['running', 'processing', 'queued', 'retry_wait', 'checkpointed', 'unknown'].includes(tone) ? 'info'
+      : ['failed', 'invalid', 'error', 'cancelled'].includes(tone) ? 'danger' : 'muted';
+  return <span className={`status-pill ${kind}`}><i />{prettyStatus(status)}</span>;
+}
+
+function LoginScreen({ onLogin }: { onLogin: () => void }) {
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('/admin/login', { method: 'POST', body: JSON.stringify({ password }) });
+      onLogin();
+    } catch (value) {
+      setError(value instanceof Error ? value.message : 'Unable to sign in.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <main className="login-screen">
+      <div className="login-glow" />
+      <form className="login-card" onSubmit={submit}>
+        <BrandMark large />
+        <span className="eyebrow">PRIVATE ADMIN CONSOLE</span>
+        <h1>Welcome back.</h1>
+        <p>Sign in to manage your provider pool and universal AI endpoint.</p>
+        <label className="field-label" htmlFor="admin-password">Administrator password</label>
+        <div className="input-with-icon"><LockKeyhole size={17} /><input id="admin-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Enter your password" required /></div>
+        {error && <div className="inline-error"><TriangleAlert size={15} />{error}</div>}
+        <button className="button primary full" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <LockKeyhole size={16} />} Sign in securely</button>
+        <div className="login-foot"><ShieldCheck size={14} /> Admin session is signed and HTTP-only</div>
+      </form>
+    </main>
+  );
+}
+
+function BrandMark({ large = false }: { large?: boolean }) {
+  return <div className={`brand-mark ${large ? 'large' : ''}`}><span className="brand-glyph">V</span><div><strong>Victorious</strong><strong>AI Studio</strong><small>One URL. Unlimited AI.</small></div></div>;
+}
+
+function Sidebar({ page, setPage, mobileOpen, closeMobile, onLogout }: { page: Page; setPage: (page: Page) => void; mobileOpen: boolean; closeMobile: () => void; onLogout: () => void }) {
+  const nav: { id: Page; label: string; icon: typeof Home }[] = [
+    { id: 'dashboard', label: 'Dashboard', icon: Home },
+    { id: 'providers', label: 'Provider Pool', icon: Network },
+    { id: 'tasks', label: 'Tasks & Relay', icon: FolderKanban },
+    { id: 'api', label: 'API Access', icon: KeyRound },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+  return <>
+    {mobileOpen && <button className="mobile-scrim" onClick={closeMobile} aria-label="Close navigation" />}
+    <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
+      <div className="brand-row"><BrandMark /><button className="icon-button sidebar-close" onClick={closeMobile} aria-label="Close menu"><X size={18} /></button></div>
+      <div className="workspace-switch"><span className="workspace-avatar">V</span><span><b>Studio workspace</b><small>Owner account</small></span><ChevronDown size={14} /></div>
+      <div className="nav-label">WORKSPACE</div>
+      <nav className="main-nav">
+        {nav.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${page === id ? 'active' : ''}`} onClick={() => { setPage(id); closeMobile(); }}><Icon size={18} strokeWidth={1.8} /><span>{label}</span>{id === 'tasks' && <span className="nav-count">{0}</span>}</button>)}
+      </nav>
+      <div className="nav-label second">TOOLS</div>
+      <a className="nav-item nav-link" href="https://platform.openai.com/docs/api-reference" target="_blank" rel="noreferrer"><BookOpen size={18} strokeWidth={1.8} /><span>API reference</span><ArrowUpRight size={13} /></a>
+      <a className="nav-item nav-link" href="https://developers.cloudflare.com/workers/" target="_blank" rel="noreferrer"><Globe2 size={18} strokeWidth={1.8} /><span>Deployment guide</span><ArrowUpRight size={13} /></a>
+      <div className="sidebar-spacer" />
+      <div className="system-card"><div className="system-icon"><span /></div><div><b>System status</b><small>All systems operational</small></div><span className="live-dot" /></div>
+      <div className="sidebar-footer"><div className="footer-crown">✦</div><strong>Build. Orchestrate. Succeed.</strong><span>Secure provider routing, built for you.</span></div>
+      <button className="sidebar-logout" onClick={onLogout}><LogOut size={15} /> Sign out</button>
+    </aside>
+  </>;
+}
+
+function EndpointBar({ endpoint }: { endpoint: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(endpoint);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch { /* Clipboard can be blocked outside secure contexts. */ }
+  };
+  return <div className="endpoint-bar"><div className="endpoint-flash"><Zap size={21} fill="currentColor" /></div><div className="endpoint-copy"><small>Your Universal API Endpoint</small><strong>{endpoint}</strong></div><span className="endpoint-secure"><ShieldCheck size={14} /> HTTPS</span><button className="button copy-button" onClick={copy}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? 'Copied' : 'Copy'}</button></div>;
+}
+
+function MetricCard({ icon: Icon, label, value, detail, tone, delta, deltaDown = false }: { icon: typeof Home; label: string; value: string; detail: string; tone: string; delta?: string; deltaDown?: boolean }) {
+  return <div className={`metric-card ${tone}`}><div className="metric-icon"><Icon size={22} /></div><div className="metric-copy"><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>{delta && <span className={`metric-delta ${deltaDown ? 'down' : ''}`}>{deltaDown ? <ArrowDownRight size={14} /> : <ArrowUpRight size={14} />}{delta}</span>}</div>;
+}
+
+function RouteDiagram({ providers }: { providers: Provider[] }) {
+  const available = providers.filter((provider) => provider.enabled && provider.freeTier).slice(0, 4);
+  return <section className="panel orchestration-panel">
+    <div className="panel-heading"><div><span className="section-icon blue"><GitBranch size={17} /></span><h2>AI Orchestration Engine</h2><span className="live-badge"><i /> Live</span></div><span className="panel-subtitle">Automatic routing · failover · checkpoints</span></div>
+    <div className="orchestration-flow">
+      <div className="flow-node user-node"><div className="node-symbol"><TerminalSquare size={21} /></div><b>API Request</b><small>Fire Counsel & apps</small></div>
+      <div className="flow-line"><span /></div>
+      <div className="flow-node router-node"><div className="router-crown">♛</div><div><strong>Victorious AI Studio</strong><b>Router Engine</b></div><small>Smart routing · failover · optimization</small><span className="router-glow" /></div>
+      <div className="provider-stack">{(available.length ? available : []).map((provider, index) => <div className="provider-chip" key={provider.id}><span className={`provider-symbol provider-${index % 5}`}>{provider.name.slice(0, 1)}</span><span>{provider.name}</span><small>{provider.models.filter((model) => model.enabled).length} model{provider.models.filter((model) => model.enabled).length === 1 ? '' : 's'}</small><i className={provider.health === 'healthy' ? 'green' : 'amber'} /></div>)}{!available.length && <div className="provider-empty-chip"><Plus size={13} /> Add your first provider</div>}</div>
+      <div className="flow-line end"><span /></div>
+      <div className="flow-node success-node"><div className="success-check"><Check size={18} /></div><b>Task complete</b><small>Safe handoff</small></div>
+    </div>
+    <div className="orchestration-foot"><span><i className="legend-dot green" /> Healthy connections</span><span><i className="legend-dot blue" /> Checkpointed relay</span><span><i className="legend-dot violet" /> Provider-agnostic API</span></div>
+  </section>;
+}
+
+function ProviderStatus({ providers, onManage }: { providers: Provider[]; onManage: () => void }) {
+  const active = providers.filter((provider) => provider.enabled && provider.freeTier);
+  return <section className="panel provider-status-panel">
+    <div className="panel-heading compact"><div><span className="section-icon cyan"><Share2Icon /></span><h2>Provider pool status</h2></div><button className="text-button" onClick={onManage}>Manage <ArrowRight size={14} /></button></div>
+    {!active.length ? <div className="empty-state small"><div className="empty-icon"><Cpu size={19} /></div><strong>No providers connected</strong><span>Add a free-tier key to start routing.</span><button className="button small-button" onClick={onManage}><Plus size={14} /> Add provider</button></div> : <div className="provider-status-list">{active.slice(0, 5).map((provider, index) => {
+      const enabledModels = provider.models.filter((model) => model.enabled);
+      const status = provider.health === 'healthy' ? 'Healthy' : provider.health === 'invalid' ? 'Needs attention' : provider.health === 'cooldown' ? 'Cooling down' : 'Not tested';
+      const fill = provider.health === 'healthy' ? 96 : provider.health === 'invalid' ? 22 : provider.health === 'cooldown' ? 48 : 70;
+      return <div className="provider-health-row" key={provider.id}><div className="provider-row-top"><span className={`provider-symbol provider-${index % 5}`}>{provider.name.slice(0, 1)}</span><strong>{provider.name}</strong><span className={`health-label ${provider.health === 'healthy' ? 'healthy' : ''}`}>{status}</span></div><div className="health-progress"><span className={`progress-${index % 5}`} style={{ width: `${fill}%` }} /></div><div className="provider-row-meta"><span>{enabledModels.length} model{enabledModels.length === 1 ? '' : 's'} · {provider.adapter === 'gemini' ? 'Gemini API' : 'OpenAI-compatible'}</span><span>{provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs ? `${provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs} ms` : '—'}</span></div></div>;
+    })}</div>}
+    <div className="provider-status-footer"><span><i className="live-dot" /> {active.length} active connection{active.length === 1 ? '' : 's'}</span><span>Free tier only</span></div>
+  </section>;
+}
+
+function Share2Icon() { return <Network size={16} />; }
+
+function TaskPlayground({ providers, onCreated }: { providers: Provider[]; onCreated: (task: StudioTask) => void }) {
+  const [prompt, setPrompt] = useState('');
+  const [model, setModel] = useState('auto');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const models = providers.flatMap((provider) => provider.models.filter((item) => item.enabled).map((item) => ({ id: `${provider.providerKey}/${item.modelId}`, label: `${provider.name} · ${item.displayName}` })));
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!prompt.trim()) return;
+    setBusy(true);
+    setMessage('');
+    try {
+      const task = await api<StudioTask>('/admin/tasks', { method: 'POST', body: JSON.stringify({ prompt: prompt.trim(), model, max_relay_hops: 2 }) });
+      onCreated(task);
+      setPrompt('');
+      setMessage('Task queued. You can follow its checkpoints below.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Task could not be queued.');
+    } finally { setBusy(false); }
+  };
+  return <section className="panel playground-panel">
+    <div className="panel-heading"><div><span className="section-icon violet"><Sparkles size={17} /></span><h2>Create new task</h2></div><button className="icon-button subtle" title="Tasks use checkpointed relay when a response is cut off"><CircleHelp size={16} /></button></div>
+    <div className="task-tabs"><span className="selected"><MessageIcon /> Chat</span><span><TerminalSquare size={14} /> Code</span><span><Eye size={14} /> Analysis</span></div>
+    <form onSubmit={submit}>
+      <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Write a prompt or task for your AI provider…" rows={4} maxLength={100_000} />
+      <div className="playground-controls"><label className="select-control"><Cpu size={14} /><select value={model} onChange={(event) => setModel(event.target.value)}><option value="auto">Auto-select model</option>{models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select><ChevronDown size={13} /></label><span className="relay-chip"><GitBranch size={13} /> Relay enabled</span></div>
+      <button className="button run-button" type="submit" disabled={busy || !prompt.trim()}>{busy ? <LoaderCircle size={17} className="spin" /> : <Send size={16} />} Run task <ArrowRight size={15} /></button>
+      {message && <div className={`form-note ${message.includes('could not') ? 'error' : ''}`}>{message}</div>}
+    </form>
+  </section>;
+}
+
+function MessageIcon() { return <Send size={14} />; }
+
+function ActiveTasks({ tasks, onViewAll, onSelect }: { tasks: StudioTask[]; onViewAll: () => void; onSelect: (id: string) => void }) {
+  return <section className="panel active-tasks-panel">
+    <div className="panel-heading"><div><span className="section-icon cyan"><Activity size={17} /></span><h2>Active tasks</h2></div><button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button></div>
+    {tasks.length ? <div className="task-list">{tasks.slice(0, 5).map((task, index) => <button className="task-row" key={task.id} onClick={() => onSelect(task.id)}><span className={`task-orb orb-${index % 4}`}>{task.status === 'COMPLETED' ? <Check size={14} /> : task.status === 'FAILED' ? <X size={14} /> : <LoaderCircle size={14} />}</span><span className="task-primary"><strong>{task.id.slice(-10).toUpperCase()}</strong><small>{task.promptPreview || task.currentStage}</small></span><span className="task-duration">{task.attempts ? `${task.attempts} attempt${task.attempts === 1 ? '' : 's'}` : formatTime(task.updatedAt)}</span><StatusPill status={task.status} /></button>)}</div> : <div className="empty-state inline-empty"><span className="empty-icon"><Activity size={18} /></span><strong>No tasks yet</strong><span>Use the playground to start your first task.</span></div>}
+    <div className="task-list-footer"><span><span className="live-dot" /> Refreshing in real time</span><span>{tasks.length} recent</span></div>
+  </section>;
+}
+
+function AnalyticsPanel({ summary }: { summary: Summary | null }) {
+  const requests = summary?.metrics.totalRequests ?? 0;
+  const chartValues = summary?.requestTrend?.length === 24 ? summary.requestTrend : Array.from({ length: 24 }, () => 0);
+  const peak = Math.max(1, ...chartValues);
+  const chartPoints = chartValues.map((value, index) => `${(index * 325 / (chartValues.length - 1)).toFixed(1)},${112 - (value / peak) * 100}`);
+  const points = chartPoints.join(' ');
+  const yLabels = [peak, Math.round(peak * 2 / 3), Math.round(peak / 3), 0].map((value) => formatNumber(value));
+  return <section className="panel analytics-panel">
+    <div className="panel-heading"><div><span className="section-icon blue"><Gauge size={17} /></span><h2>Analytics</h2></div><span className="period-chip">24 hours <ChevronDown size={12} /></span></div>
+    <div className="chart-wrap"><div className="chart-y-labels">{yLabels.map((label, index) => <span key={index}>{label}</span>)}</div><svg className="chart-svg" viewBox="0 0 325 118" preserveAspectRatio="none" role="img" aria-label="Request volume chart"><defs><linearGradient id="areaFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#2683ff" stopOpacity=".34" /><stop offset="100%" stopColor="#2683ff" stopOpacity="0" /></linearGradient></defs><path d={`M0,112 L${points.replaceAll(' ', ' L')} L325,112 Z`} fill="url(#areaFill)" /><polyline points={points} fill="none" stroke="#42b9ff" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />{chartValues.map((value, index) => <circle key={index} cx={(index * 325) / (chartValues.length - 1)} cy={112 - (value / peak) * 100} r="2.1" fill="#54d6ff" stroke="#102840" strokeWidth="1.5" />)}</svg><div className="chart-callout">{formatNumber(requests)} req <small>Requests</small></div><div className="chart-x-labels"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>Now</span></div></div>
+    <div className="analytics-stats"><div><small>Requests</small><strong>{formatNumber(requests)}</strong></div><div><small>Success rate</small><strong className="mint-text">{summary?.metrics.successRate ?? 100}%</strong></div><div><small>Avg latency</small><strong>{summary?.metrics.averageLatencyMs ? `${(summary.metrics.averageLatencyMs / 1000).toFixed(1)}s` : '—'}</strong></div></div>
+  </section>;
+}
+
+function ActivityFeed({ events }: { events: StudioEvent[] }) {
+  return <section className="panel activity-panel">
+    <div className="panel-heading"><div><span className="section-icon blue"><Activity size={17} /></span><h2>Real-time activity</h2></div><span className="live-badge"><i /> Live feed</span></div>
+    {events.length ? <div className="activity-list">{events.slice(0, 7).map((event) => <div className="activity-row" key={event.id}><span className={`activity-indicator ${event.eventType.includes('fail') ? 'red' : event.eventType.includes('success') || event.eventType.includes('completed') ? 'green' : 'blue'}`} /><time>{formatTime(event.createdAt)}</time><span className="activity-message">{event.message}</span><span className="activity-type">{prettyStatus(event.eventType)}</span></div>)}</div> : <div className="empty-state activity-empty"><span className="empty-icon"><Activity size={18} /></span><strong>Events will appear here</strong><span>Provider checks and task progress are recorded as they happen.</span></div>}
+  </section>;
+}
+
+function CounselCard({ onApi }: { onApi: () => void }) {
+  return <section className="counsel-card"><div className="counsel-glow" /><div className="counsel-header"><span className="flame-icon"><Flame size={21} fill="currentColor" /></span><div><strong>Powered for Fire Counsel</strong><small>One API for your applications</small></div></div><div className="counsel-visual"><div className="brain-orbit orbit-one" /><div className="brain-orbit orbit-two" /><div className="brain-core"><Sparkles size={26} /></div></div><p>Connect once. Route smartly. Keep your upstream keys private.</p><button className="button counsel-button" onClick={onApi}>View connection guide <ArrowRight size={14} /></button></section>;
+}
+
+function DashboardPage({ summary, onManage, onTaskCreated, onViewAll, onSelectTask, onApi }: { summary: Summary | null; onManage: () => void; onTaskCreated: (task: StudioTask) => void; onViewAll: () => void; onSelectTask: (id: string) => void; onApi: () => void }) {
+  const metrics = summary?.metrics;
+  return <>
+    <div className="metrics-grid">
+      <MetricCard icon={Rocket} label="Total requests" value={formatNumber(metrics?.totalRequests ?? 0)} detail="Last 24 hours" tone="metric-blue" delta="Live" />
+      <MetricCard icon={CheckCircle2} label="Success rate" value={`${metrics?.successRate ?? 100}%`} detail="Completed API requests" tone="metric-green" delta={metrics?.successRate === 100 || metrics?.successRate === undefined ? 'Healthy' : 'Tracked'} />
+      <MetricCard icon={Clock3} label="Avg response" value={metrics?.averageLatencyMs ? `${(metrics.averageLatencyMs / 1000).toFixed(1)}s` : '—'} detail="Request latency" tone="metric-purple" delta="24h" />
+      <MetricCard icon={Database} label="Tokens used" value={formatNumber(metrics?.tokensToday ?? 0)} detail="Recorded today" tone="metric-amber" delta="Usage" />
+    </div>
+    <div className="dashboard-top-grid"><RouteDiagram providers={summary?.providers ?? []} /><ProviderStatus providers={summary?.providers ?? []} onManage={onManage} /></div>
+    <div className="dashboard-middle-grid"><TaskPlayground providers={summary?.providers ?? []} onCreated={onTaskCreated} /><ActiveTasks tasks={summary?.tasks ?? []} onViewAll={onViewAll} onSelect={onSelectTask} /><AnalyticsPanel summary={summary} /></div>
+    <div className="dashboard-bottom-grid"><ActivityFeed events={summary?.activity ?? []} /><CounselCard onApi={onApi} /></div>
+  </>;
+}
+
+function PageHeader({ eyebrow, title, description, action }: { eyebrow: string; title: string; description: string; action?: React.ReactNode }) {
+  return <div className="page-header"><div><span className="eyebrow">{eyebrow}</span><h1>{title}</h1><p>{description}</p></div>{action}</div>;
+}
+
+function ProviderPage({ providers, refresh, notify }: { providers: Provider[]; refresh: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void }) {
+  const [showForm, setShowForm] = useState(false);
+  const [rotateTarget, setRotateTarget] = useState<Provider | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const filtered = providers.filter((provider) => `${provider.name} ${provider.providerKey}`.toLowerCase().includes(query.toLowerCase()));
+  const toggle = async (provider: Provider) => {
+    setBusy(provider.id);
+    try { await api(`/admin/providers/${provider.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !provider.enabled }) }); await refresh(); notify(`${provider.name} ${provider.enabled ? 'paused' : 'enabled'}.`); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Provider update failed.', 'error'); }
+    finally { setBusy(null); }
+  };
+  const test = async (provider: Provider) => {
+    setBusy(provider.id);
+    try { const result = await api<{ success: boolean; message?: string; latencyMs: number }>(`/admin/providers/${provider.id}/test`, { method: 'POST' }); await refresh(); notify(result.success ? `Connection healthy · ${result.latencyMs} ms` : result.message ?? 'Provider test failed.', result.success ? 'success' : 'error'); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Provider test failed.', 'error'); }
+    finally { setBusy(null); }
+  };
+  const toggleModel = async (modelId: string, enabled: boolean) => {
+    try { await api(`/admin/models/${modelId}`, { method: 'PATCH', body: JSON.stringify({ enabled: !enabled }) }); await refresh(); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Model update failed.', 'error'); }
+  };
+  return <>
+    <PageHeader eyebrow="ROUTING INFRASTRUCTURE" title="Provider pool" description="Connect free-tier AI APIs and manage model health, priorities and failover." action={<button className="button primary" onClick={() => setShowForm(true)}><Plus size={16} /> Add provider</button>} />
+    <div className="provider-toolbar"><div className="search-box"><Search size={16} /><input placeholder="Search providers or models" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-note"><ShieldCheck size={15} /> Credentials are encrypted at rest</div></div>
+    {!filtered.length ? <div className="panel empty-page"><div className="empty-icon large"><Network size={24} /></div><h3>{providers.length ? 'No matching providers' : 'Your provider pool is empty'}</h3><p>Add an authorized provider key to make it available for automatic routing and failover.</p><button className="button primary" onClick={() => setShowForm(true)}><Plus size={16} /> Add a provider</button></div> : <div className="provider-grid">{filtered.map((provider, index) => <section className="panel provider-card" key={provider.id}><div className="provider-card-top"><div className={`provider-symbol large provider-${index % 5}`}>{provider.name.slice(0, 1)}</div><div className="provider-card-title"><strong>{provider.name}</strong><small>{provider.providerKey} · {provider.adapter}</small></div><button className="icon-button" onClick={() => void toggle(provider)} disabled={busy === provider.id} title={provider.enabled ? 'Pause provider' : 'Enable provider'}>{busy === provider.id ? <LoaderCircle className="spin" size={16} /> : <MoreHorizontal size={18} />}</button></div><div className="provider-card-meta"><StatusPill status={provider.health} /><span className={`tier-label ${provider.freeTier ? 'free' : 'paid'}`}>{provider.freeTier ? 'Free-tier route' : 'Paid route disabled'}</span></div>{provider.lastError && <div className="provider-error"><TriangleAlert size={14} />{provider.lastError}</div>}<div className="model-heading"><span>Models <b>{provider.models.length}</b></span><span>Priority</span></div><div className="model-list">{provider.models.map((model) => <div className="model-row" key={model.id}><button className={`toggle ${model.enabled ? 'on' : ''}`} onClick={() => void toggleModel(model.id, model.enabled)} aria-label={`Toggle ${model.modelId}`}><i /></button><span className="model-name"><strong>{model.displayName}</strong><small>{model.modelId}</small></span><span className="model-latency">{model.lastLatencyMs ? `${model.lastLatencyMs}ms` : '—'}</span><span className="priority-badge">{model.priority}</span></div>)}</div><div className="provider-card-footer"><span><LockKeyhole size={13} /> Key encrypted</span><button className="button outline small-button" onClick={() => setRotateTarget(provider)}><KeyRound size={13} /> Rotate key</button><button className="button outline small-button" onClick={() => void test(provider)} disabled={busy === provider.id}>{busy === provider.id ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Test connection</button><button className={`provider-toggle ${provider.enabled ? 'enabled' : ''}`} onClick={() => void toggle(provider)} aria-label={provider.enabled ? 'Disable provider' : 'Enable provider'}><i /></button></div></section>)}</div>}
+    {showForm && <AddProviderModal onClose={() => setShowForm(false)} onCreated={async () => { setShowForm(false); await refresh(); notify('Provider added. Test its connection before use.'); }} notify={notify} />}
+    {rotateTarget && <RotateProviderKeyModal provider={rotateTarget} onClose={() => setRotateTarget(null)} onRotated={async () => { setRotateTarget(null); await refresh(); notify('Provider key rotated. Test the connection before routing.'); }} notify={notify} />}
+  </>;
+}
+
+function RotateProviderKeyModal({ provider, onClose, onRotated, notify }: { provider: Provider; onClose: () => void; onRotated: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void }) {
+  const [apiKey, setApiKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      await api(`/admin/providers/${provider.id}/credential`, { method: 'PATCH', body: JSON.stringify({ apiKey }) });
+      await onRotated();
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Provider key could not be rotated.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <Modal title={`Rotate ${provider.name} key`} subtitle="The previous credential is replaced. The new key is encrypted and never returned." onClose={onClose}>
+    <form className="modal-form" onSubmit={submit}>
+      <label className="field-label">New provider API key<div className="secret-input"><input className="form-input" type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password" placeholder="Paste the replacement key" required /><button type="button" className="icon-button" onClick={() => setShowKey((value) => !value)}>{showKey ? <EyeOff size={16} /> : <Eye size={16} />}</button></div></label>
+      <div className="key-reveal-warning"><TriangleAlert size={17} /><span>Routing for this provider will pause until the replacement key is tested.</span></div>
+      <div className="modal-actions"><button type="button" className="button outline" onClick={onClose}>Cancel</button><button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={15} />} Replace key</button></div>
+    </form>
+  </Modal>;
+}
+
+function AddProviderModal({ onClose, onCreated, notify }: { onClose: () => void; onCreated: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void }) {
+  const [providerKey, setProviderKey] = useState('groq');
+  const [name, setName] = useState('Groq');
+  const [adapter, setAdapter] = useState<'openai-compatible' | 'gemini'>('openai-compatible');
+  const [baseUrl, setBaseUrl] = useState('https://api.groq.com/openai/v1');
+  const [apiKey, setApiKey] = useState('');
+  const [models, setModels] = useState('llama-3.3-70b-versatile');
+  const [freeTier, setFreeTier] = useState(true);
+  const [showKey, setShowKey] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const presets: Record<string, { name: string; key: string; url: string; adapter: 'openai-compatible' | 'gemini'; model: string }> = {
+    groq: { name: 'Groq', key: 'groq', url: 'https://api.groq.com/openai/v1', adapter: 'openai-compatible', model: 'llama-3.3-70b-versatile' },
+    cerebras: { name: 'Cerebras', key: 'cerebras', url: 'https://api.cerebras.ai/v1', adapter: 'openai-compatible', model: 'llama-3.3-70b' },
+    mistral: { name: 'Mistral', key: 'mistral', url: 'https://api.mistral.ai/v1', adapter: 'openai-compatible', model: 'mistral-small-latest' },
+    openrouter: { name: 'OpenRouter', key: 'openrouter', url: 'https://openrouter.ai/api/v1', adapter: 'openai-compatible', model: 'meta-llama/llama-3.3-70b-instruct:free' },
+    nvidia: { name: 'NVIDIA NIM', key: 'nvidia', url: 'https://integrate.api.nvidia.com/v1', adapter: 'openai-compatible', model: 'meta/llama-3.3-70b-instruct' },
+    sambanova: { name: 'SambaNova', key: 'sambanova', url: 'https://api.sambanova.ai/v1', adapter: 'openai-compatible', model: 'Meta-Llama-3.3-70B-Instruct' },
+    gemini: { name: 'Google Gemini', key: 'gemini', url: '', adapter: 'gemini', model: 'gemini-2.5-flash' },
+    custom: { name: 'Custom provider', key: 'custom', url: 'https://api.example.com/v1', adapter: 'openai-compatible', model: 'your-model-id' },
+  };
+  const choosePreset = (value: string) => {
+    const preset = presets[value];
+    setProviderKey(preset.key); setName(preset.name); setBaseUrl(preset.url); setAdapter(preset.adapter); setModels(preset.model);
+  };
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const modelList = models.split(/[\n,]+/u).map((entry) => entry.trim()).filter(Boolean).map((modelId, index) => ({ modelId, displayName: modelId, priority: (index + 1) * 10 }));
+      await api('/admin/providers', { method: 'POST', body: JSON.stringify({ providerKey, name, adapter, baseUrl, apiKey, freeTier, models: modelList }) });
+      await onCreated();
+    } catch (error) { notify(error instanceof Error ? error.message : 'Could not add provider.', 'error'); }
+    finally { setBusy(false); }
+  };
+  return <Modal title="Connect a provider" subtitle="The key is encrypted before it is stored and never shown again." onClose={onClose}>
+    <form className="modal-form" onSubmit={submit}>
+      <label className="field-label">Provider preset<select className="form-select" value={Object.keys(presets).find((key) => presets[key].key === providerKey && presets[key].name === name) ?? 'custom'} onChange={(event) => choosePreset(event.target.value)}>{Object.entries(presets).map(([key, preset]) => <option key={key} value={key}>{preset.name}</option>)}</select></label>
+      <div className="form-grid two"><label className="field-label">Display name<input className="form-input" value={name} onChange={(event) => setName(event.target.value)} required /></label><label className="field-label">Provider slug<input className="form-input" value={providerKey} onChange={(event) => setProviderKey(event.target.value.toLowerCase().replace(/[^a-z0-9_-]/gu, '-'))} required /></label></div>
+      <label className="field-label">Adapter<select className="form-select" value={adapter} onChange={(event) => setAdapter(event.target.value as 'openai-compatible' | 'gemini')}><option value="openai-compatible">OpenAI-compatible API</option><option value="gemini">Google Gemini API</option></select></label>
+      {adapter === 'openai-compatible' && <label className="field-label">API base URL<input className="form-input" type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" required /><small>Use the provider's OpenAI-compatible base URL, without /chat/completions.</small></label>}
+      <label className="field-label">Provider API key<div className="secret-input"><input className="form-input" type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password" placeholder="Paste provider key" required /><button type="button" className="icon-button" onClick={() => setShowKey((value) => !value)}>{showKey ? <EyeOff size={16} /> : <Eye size={16} />}</button></div></label>
+      <label className="field-label">Model IDs<textarea className="form-textarea" value={models} onChange={(event) => setModels(event.target.value)} rows={3} placeholder="One model per line" required /><small>Model availability and free quotas are controlled by each provider; verify their current terms.</small></label>
+      <label className="checkbox-row"><input type="checkbox" checked={freeTier} onChange={(event) => setFreeTier(event.target.checked)} /><span><strong>Authorized free-tier connection</strong><small>Only checked free-tier providers are eligible for routing.</small></span></label>
+      <div className="modal-actions"><button type="button" className="button outline" onClick={onClose}>Cancel</button><button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />} Add securely</button></div>
+    </form>
+  </Modal>;
+}
+
+function TasksPage({ tasks, refresh, onSelect, notify }: { tasks: StudioTask[]; refresh: () => Promise<void>; onSelect: (id: string) => void; notify: (message: string, kind?: 'success' | 'error') => void }) {
+  const [filter, setFilter] = useState('all');
+  const visible = tasks.filter((task) => filter === 'all' || task.status.toLowerCase() === filter);
+  const cancel = async (task: StudioTask) => {
+    try { await api(`/admin/tasks/${task.id}/cancel`, { method: 'POST' }); await refresh(); notify('Task cancelled.'); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Could not cancel task.', 'error'); }
+  };
+  const resume = async (task: StudioTask) => {
+    try { await api(`/admin/tasks/${task.id}/resume`, { method: 'POST' }); await refresh(); notify('Task resumed.'); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Could not resume task.', 'error'); }
+  };
+  return <>
+    <PageHeader eyebrow="EXECUTION MONITOR" title="Tasks & relay" description="Inspect persistent task state, provider attempts and saved handoff checkpoints." action={<button className="button outline" onClick={() => void refresh()}><RefreshCw size={15} /> Refresh</button>} />
+    <div className="filter-tabs">{['all', 'queued', 'running', 'completed', 'failed'].map((item) => <button className={filter === item ? 'active' : ''} key={item} onClick={() => setFilter(item)}>{prettyStatus(item)}<span>{item === 'all' ? tasks.length : tasks.filter((task) => task.status.toLowerCase() === item).length}</span></button>)}</div>
+    <section className="panel data-panel"><div className="table-scroll"><table className="data-table"><thead><tr><th>Task</th><th>Model route</th><th>Status</th><th>Stage</th><th>Attempts</th><th>Updated</th><th /></tr></thead><tbody>{visible.map((task) => <tr key={task.id}><td><button className="table-task" onClick={() => onSelect(task.id)}><strong>{task.id.slice(-12).toUpperCase()}</strong><small>{task.promptPreview || 'No prompt preview'}</small></button></td><td><span className="mono-cell">{task.model}</span></td><td><StatusPill status={task.status} /></td><td>{prettyStatus(task.currentStage)}</td><td>{task.attempts}</td><td>{formatTime(task.updatedAt)}</td><td className="row-actions">{['FAILED', 'RETRY_WAIT'].includes(task.status) && <button className="text-button" onClick={() => void resume(task)}>Resume</button>}{!['COMPLETED', 'FAILED', 'CANCELLED'].includes(task.status) && <button className="icon-button danger" title="Cancel task" onClick={() => void cancel(task)}><X size={15} /></button>}<button className="icon-button" title="View details" onClick={() => onSelect(task.id)}><ChevronRight size={16} /></button></td></tr>)}</tbody></table></div>{!visible.length && <div className="empty-state"><div className="empty-icon"><FolderKanban size={20} /></div><strong>No tasks in this view</strong><span>New requests are added when an API client submits work.</span></div>}</section>
+  </>;
+}
+
+function ApiAccessPage({ clients, refresh, notify, endpoint }: { clients: ApiClient[]; refresh: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void; endpoint: string }) {
+  const [name, setName] = useState('Fire Counsel');
+  const [busy, setBusy] = useState(false);
+  const [requestsPerMinute, setRequestsPerMinute] = useState(30);
+  const [dailyTokenLimit, setDailyTokenLimit] = useState(100_000);
+  const [monthlyTokenLimit, setMonthlyTokenLimit] = useState(3_000_000);
+  const [newKey, setNewKey] = useState('');
+  const [revealed, setRevealed] = useState(false);
+  const create = async (event: React.FormEvent) => {
+    event.preventDefault(); setBusy(true);
+    try { const result = await api<{ key: string }>('/admin/clients', { method: 'POST', body: JSON.stringify({ name, requestsPerMinute, dailyTokenLimit, monthlyTokenLimit }) }); setNewKey(result.key); setRevealed(true); setName(''); await refresh(); }
+    catch (error) { notify(error instanceof Error ? error.message : 'API key creation failed.', 'error'); }
+    finally { setBusy(false); }
+  };
+  const toggle = async (client: ApiClient) => {
+    try { await api(`/admin/clients/${client.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !client.enabled }) }); await refresh(); notify(`API key ${client.enabled ? 'revoked' : 'activated'}.`); }
+    catch (error) { notify(error instanceof Error ? error.message : 'API key update failed.', 'error'); }
+  };
+  return <>
+    <PageHeader eyebrow="APPLICATION CONNECTIONS" title="API access" description="Create and revoke Victorious client keys. Upstream provider credentials are never shared with applications." />
+    <div className="api-page-grid"><section className="panel api-key-create"><div className="panel-heading"><div><span className="section-icon blue"><KeyRound size={17} /></span><h2>Create a client key</h2></div></div><p className="panel-description">Keys are hashed before storage and only shown once after creation. Keep the secret on your server.</p><form className="modal-form" onSubmit={create}><label className="field-label">Application name<input className="form-input" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Fire Counsel" required /></label><div className="form-grid two"><label className="field-label">Requests per minute<input className="form-input" type="number" min={1} max={600} value={requestsPerMinute} onChange={(event) => setRequestsPerMinute(Number(event.target.value))} /></label><label className="field-label">Daily token cap<input className="form-input" type="number" min={1000} max={10000000} step={1000} value={dailyTokenLimit} onChange={(event) => setDailyTokenLimit(Number(event.target.value))} /></label><label className="field-label">Monthly token cap<input className="form-input" type="number" min={1000} max={100000000} step={10000} value={monthlyTokenLimit} onChange={(event) => setMonthlyTokenLimit(Number(event.target.value))} /></label></div><button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />} Generate API key</button></form><div className="key-security-note"><ShieldCheck size={16} /><span><strong>Client keys are separate from provider keys</strong><small>Revoke any key instantly without touching your upstream provider connections.</small></span></div></section><section className="panel connection-snippet"><div className="panel-heading"><div><span className="section-icon violet"><TerminalSquare size={17} /></span><h2>Fire Counsel connection</h2></div><span className="safe-label">Server-side only</span></div><p className="panel-description">Set these environment variables in your application backend. Never put the key in browser code.</p><pre className="code-block"><code><span className="code-purple">AI_BASE_URL</span>=<span className="code-green">"{endpoint.replace('/chat/completions', '')}"</span>{'\n'}<span className="code-purple">AI_API_KEY</span>=<span className="code-green">"$VICTORIOUS_API_KEY"</span>{'\n'}<span className="code-purple">AI_DEFAULT_MODEL</span>=<span className="code-green">"auto"</span></code></pre><button className="button outline small-button" onClick={() => navigator.clipboard.writeText(`AI_BASE_URL="${endpoint.replace('/chat/completions', '')}"\nAI_API_KEY="$VICTORIOUS_API_KEY"\nAI_DEFAULT_MODEL="auto"`)}><Copy size={14} /> Copy snippet</button></section></div>
+    <section className="panel clients-panel"><div className="panel-heading"><div><span className="section-icon cyan"><FileKey2 size={17} /></span><h2>Client keys</h2></div><span className="subtle-text">{clients.length} total</span></div>{clients.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>Application</th><th>Permissions</th><th>Rate limit</th><th>Daily token cap</th><th>Monthly token cap</th><th>Last used</th><th>Status</th><th /></tr></thead><tbody>{clients.map((client) => <tr key={client.id}><td><strong>{client.name}</strong><small className="block-muted">Created {formatTime(client.createdAt)}</small></td><td><span className="permission-chip">chat</span><span className="permission-chip">tasks</span><span className="permission-chip">models</span></td><td>{client.requestsPerMinute} req/min</td><td>{formatNumber(client.dailyTokenLimit)}</td><td>{formatNumber(client.monthlyTokenLimit)}</td><td>{formatTime(client.lastUsedAt)}</td><td><StatusPill status={client.enabled ? 'active' : 'disabled'} /></td><td><button className="button outline small-button" onClick={() => void toggle(client)}>{client.enabled ? <Trash2 size={13} /> : <Check size={13} />}{client.enabled ? 'Revoke' : 'Enable'}</button></td></tr>)}</tbody></table></div> : <div className="empty-state compact-empty"><strong>No client keys yet</strong><span>Create a key for Fire Counsel or another trusted backend.</span></div>}</section>
+    {revealed && <Modal title="Copy your new API key" subtitle="This key is shown once. Copy it now and store it in a server-side secret manager." onClose={() => { setRevealed(false); setNewKey(''); }}><div className="key-reveal-warning"><TriangleAlert size={18} /><span>Closing this window permanently hides the key. It cannot be retrieved later.</span></div><div className="revealed-key"><code>{newKey}</code><button className="icon-button" onClick={() => { void navigator.clipboard.writeText(newKey); notify('API key copied.'); }}><Copy size={16} /></button></div><div className="modal-actions"><button className="button primary" onClick={() => { void navigator.clipboard.writeText(newKey); notify('API key copied.'); }}>Copy key</button><button className="button outline" onClick={() => { setRevealed(false); setNewKey(''); }}>Done</button></div></Modal>}
+  </>;
+}
+
+function SettingsPage({ configured, endpoint, onLogout }: { configured: Record<string, boolean>; endpoint: string; onLogout: () => void }) {
+  const statuses = [
+    ['Neon PostgreSQL', 'Database and durable task storage', configured.database],
+    ['Provider key vault', 'AES-256-GCM encryption configured', configured.encryptionKey],
+    ['Admin session signing', 'HTTP-only dashboard session configured', configured.sessionSecret],
+    ['Task queue', 'Cloudflare Queue binding', configured.taskQueue],
+  ];
+  return <>
+    <PageHeader eyebrow="SYSTEM CONFIGURATION" title="Settings" description="Deployment secrets, environment health and client connection details." action={<button className="button outline" onClick={onLogout}><LogOut size={15} /> Sign out</button>} />
+    <section className="panel settings-panel"><div className="panel-heading"><div><span className="section-icon blue"><Settings size={17} /></span><h2>Environment status</h2></div><span className="subtle-text">Values are never displayed</span></div><div className="settings-list">{statuses.map(([name, description, enabled]) => <div className="settings-row" key={String(name)}><span className={`settings-check ${enabled ? 'ok' : 'missing'}`}>{enabled ? <Check size={15} /> : <TriangleAlert size={15} />}</span><span><strong>{name}</strong><small>{description}</small></span><StatusPill status={enabled ? 'healthy' : 'needs_setup'} /></div>)}</div><div className="settings-callout"><ShieldCheck size={18} /><div><strong>Never commit secrets or expose upstream API keys</strong><p>Set all secrets in your hosting provider's secret manager. The dashboard only receives a boolean configuration status.</p></div></div></section>
+    <section className="panel endpoint-settings"><div className="panel-heading"><div><span className="section-icon cyan"><Zap size={17} /></span><h2>Universal endpoint</h2></div></div><div className="endpoint-inline"><code>{endpoint}</code><button className="button outline small-button" onClick={() => void navigator.clipboard.writeText(endpoint)}><Copy size={14} /> Copy</button></div><p className="panel-description">Compatible with OpenAI-style chat completions. Authenticate with a Victorious client key using the <code>Authorization: Bearer</code> header.</p></section>
+  </>;
+}
+
+function Modal({ title, subtitle, onClose, children }: { title: string; subtitle: string; onClose: () => void; children: React.ReactNode }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-card"><div className="modal-header"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>{children}</section></div>;
+}
+
+function TaskDetailsModal({ details, busy, onClose, onAction }: { details: TaskDetails; busy: boolean; onClose: () => void; onAction: (action: 'resume' | 'cancel') => void }) {
+  const task = details.task;
+  return <Modal title="Task details" subtitle={`${task.id} · ${task.model}`} onClose={onClose}><div className="task-detail-top"><StatusPill status={task.status} /><span>{prettyStatus(task.currentStage)}</span><span>{task.attempts} execution{task.attempts === 1 ? '' : 's'}</span></div><div className="detail-section"><h3>Prompt</h3><p className="detail-output">{task.payload.messages.map((message) => message.content).join('\n\n')}</p></div>{task.output && <div className="detail-section"><h3>Current output / checkpoint</h3><pre className="detail-output pre-wrap">{task.output}</pre></div>}{task.error && <div className="provider-error"><TriangleAlert size={14} />{task.error}</div>}<div className="detail-section"><h3>Provider attempts</h3>{details.attempts.length ? <div className="attempt-list">{details.attempts.map((attempt) => <div className="attempt-row" key={attempt.id}><span className={`activity-indicator ${attempt.status === 'completed' ? 'green' : 'red'}`} /><span><strong>{attempt.providerKey} · {attempt.modelId}</strong><small>{attempt.error || `Finish: ${attempt.finishReason ?? 'stop'}`}</small></span><span>{attempt.latencyMs ? `${attempt.latencyMs}ms` : '—'}</span></div>)}</div> : <p className="muted-paragraph">No provider attempts recorded yet.</p>}</div><div className="detail-section"><h3>Checkpoint / activity log</h3>{details.events.length ? <div className="detail-events">{details.events.slice(0, 12).map((event) => <div key={event.id}><time>{formatTime(event.createdAt)}</time><span>{event.message}</span></div>)}</div> : <p className="muted-paragraph">No task events recorded yet.</p>}</div><div className="modal-actions task-actions">{['FAILED', 'RETRY_WAIT'].includes(task.status) && <button className="button primary" disabled={busy} onClick={() => onAction('resume')}>{busy ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />} Resume task</button>}{!['COMPLETED', 'FAILED', 'CANCELLED'].includes(task.status) && <button className="button danger-button" disabled={busy} onClick={() => onAction('cancel')}><X size={15} /> Cancel task</button>}<button className="button outline" onClick={onClose}>Close</button></div></Modal>;
+}
+
+function Toast({ text, kind, onDismiss }: { text: string; kind: 'success' | 'error'; onDismiss: () => void }) {
+  return <div className={`toast ${kind}`}><span>{kind === 'success' ? <CheckCircle2 size={17} /> : <TriangleAlert size={17} />}</span>{text}<button className="icon-button" onClick={onDismiss}><X size={14} /></button></div>;
+}
+
+function App() {
+  const [auth, setAuth] = useState<'loading' | 'signed-out' | 'signed-in'>('loading');
+  const [page, setPage] = useState<Page>('dashboard');
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [clients, setClients] = useState<ApiClient[]>([]);
+  const [allTasks, setAllTasks] = useState<StudioTask[]>([]);
+  const [settings, setSettings] = useState<Record<string, boolean>>({});
+  const [endpoint, setEndpoint] = useState('/v1/chat/completions');
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [selectedTask, setSelectedTask] = useState<TaskDetails | null>(null);
+  const [taskBusy, setTaskBusy] = useState(false);
+  const [toast, setToast] = useState<{ text: string; kind: 'success' | 'error' } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const providers = summary?.providers ?? [];
+  const tasks = summary?.tasks ?? [];
+  const notify = useCallback((text: string, kind: 'success' | 'error' = 'success') => {
+    setToast({ text, kind });
+    window.setTimeout(() => setToast((current) => current?.text === text ? null : current), 4200);
+  }, []);
+
+  const refreshSummary = useCallback(async () => {
+    const result = await api<Summary>('/admin/summary');
+    setSummary(result);
+    if (result.endpoint) setEndpoint(result.endpoint);
+  }, []);
+  const refreshClients = useCallback(async () => {
+    const result = await api<{ clients: ApiClient[] }>('/admin/clients');
+    setClients(result.clients);
+  }, []);
+  const refreshTasks = useCallback(async () => {
+    const result = await api<{ tasks: StudioTask[] }>('/admin/tasks?limit=100');
+    setAllTasks(result.tasks);
+  }, []);
+  const refreshSettings = useCallback(async () => {
+    const result = await api<{ endpoint: string; configured: Record<string, boolean> }>('/admin/settings');
+    setEndpoint(result.endpoint);
+    setSettings(result.configured);
+  }, []);
+  const refreshAll = useCallback(async () => {
+    setLoading(true);
+    try { await Promise.all([refreshSummary(), refreshClients(), refreshSettings(), refreshTasks()]); }
+    catch (error) { if (error instanceof ApiError && error.status === 401) setAuth('signed-out'); else notify(error instanceof Error ? error.message : 'Unable to load dashboard.', 'error'); }
+    finally { setLoading(false); }
+  }, [refreshClients, refreshSettings, refreshSummary, refreshTasks, notify]);
+
+  useEffect(() => {
+    void api<{ authenticated: boolean }>('/admin/me').then((result) => setAuth(result.authenticated ? 'signed-in' : 'signed-out')).catch(() => setAuth('signed-out'));
+  }, []);
+  useEffect(() => { if (auth === 'signed-in') void refreshAll(); }, [auth, refreshAll]);
+  useEffect(() => {
+    if (auth !== 'signed-in' || page !== 'tasks') return;
+    void refreshTasks().catch(() => undefined);
+    const timer = window.setInterval(() => { void refreshTasks().catch(() => undefined); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [auth, page, refreshTasks]);
+  useEffect(() => {
+    if (auth !== 'signed-in') return;
+    const active = tasks.some((task) => ['QUEUED', 'RUNNING', 'CHECKPOINTED', 'RETRY_WAIT'].includes(task.status));
+    const timer = window.setInterval(() => { void refreshSummary().catch(() => undefined); }, active ? 3500 : 15000);
+    return () => window.clearInterval(timer);
+  }, [auth, tasks, refreshSummary]);
+
+  const openTask = async (id: string) => {
+    try { const result = await api<TaskDetails>(`/admin/tasks/${id}`); setSelectedTask(result); }
+    catch (error) { notify(error instanceof Error ? error.message : 'Could not load task details.', 'error'); }
+  };
+  const handleTaskAction = async (action: 'resume' | 'cancel') => {
+    if (!selectedTask) return;
+    setTaskBusy(true);
+    try { await api(`/admin/tasks/${selectedTask.task.id}/${action}`, { method: 'POST' }); await refreshSummary(); await openTask(selectedTask.task.id); notify(action === 'resume' ? 'Task resumed.' : 'Task cancelled.'); }
+    catch (error) { notify(error instanceof Error ? error.message : `Could not ${action} task.`, 'error'); }
+    finally { setTaskBusy(false); }
+  };
+  const logout = async () => {
+    await api('/admin/logout', { method: 'POST' }).catch(() => undefined);
+    setAuth('signed-out'); setSummary(null); setClients([]);
+  };
+
+  if (auth === 'loading') return <div className="boot-screen"><div className="boot-mark">V</div><LoaderCircle className="spin" size={22} /></div>;
+  if (auth === 'signed-out') return <LoginScreen onLogin={() => setAuth('signed-in')} />;
+
+  const pageNames: Record<Page, { title: string; subtitle: string }> = {
+    dashboard: { title: 'Your AI command center', subtitle: 'Monitor routing, tasks and provider health in one place.' },
+    providers: { title: 'Provider pool', subtitle: 'Connect and manage authorized free-tier providers.' },
+    tasks: { title: 'Tasks & relay', subtitle: 'Persistent execution, checkpoints and safe model handoffs.' },
+    api: { title: 'API access', subtitle: 'Secure app credentials and integration details.' },
+    settings: { title: 'Settings', subtitle: 'Infrastructure status and security configuration.' },
+  };
+  return <div className="app-shell">
+    <Sidebar page={page} setPage={setPage} mobileOpen={mobileOpen} closeMobile={() => setMobileOpen(false)} onLogout={() => void logout()} />
+    <main className="main-shell">
+      <header className="topbar"><button className="icon-button menu-button" onClick={() => setMobileOpen(true)} aria-label="Open menu"><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13} /><strong>{pageNames[page].title}</strong></div><div className="topbar-actions"><span className="topbar-plan"><Gift size={16} /><span>Free-tier routing</span></span><button className="icon-button notification-button" title="System notifications"><Bell size={18} /><i /></button><div className="user-profile"><div className="user-avatar">V</div><span><strong>Studio Admin</strong><small>Owner</small></span><ChevronDown size={14} /></div><button className="icon-button refresh-top" title="Refresh" onClick={() => void refreshAll()}>{loading ? <LoaderCircle size={17} className="spin" /> : <RefreshCw size={16} />}</button></div></header>
+      <div className="content-scroll"><div className="content-wrap">
+        <div className="welcome-row"><div><span className="eyebrow">{page === 'dashboard' ? 'MONDAY · YOUR STUDIO' : 'VICTORIOUS AI STUDIO'}</span><h1>{pageNames[page].title}</h1><p>{pageNames[page].subtitle}</p></div>{page === 'dashboard' && <div className="live-indicator"><i /> System live <span>·</span> {providers.length} providers</div>}</div>
+        {page === 'dashboard' && <><EndpointBar endpoint={endpoint} /><DashboardPage summary={summary} onManage={() => setPage('providers')} onTaskCreated={async () => { await refreshSummary(); notify('Task queued for execution.'); }} onViewAll={() => setPage('tasks')} onSelectTask={(id) => void openTask(id)} onApi={() => setPage('api')} /></>}
+        {page === 'providers' && <ProviderPage providers={providers} refresh={refreshSummary} notify={notify} />}
+        {page === 'tasks' && <TasksPage tasks={allTasks} refresh={async () => { await Promise.all([refreshTasks(), refreshSummary()]); }} onSelect={(id) => void openTask(id)} notify={notify} />}
+        {page === 'api' && <ApiAccessPage clients={clients} refresh={refreshClients} notify={notify} endpoint={endpoint} />}
+        {page === 'settings' && <SettingsPage configured={settings} endpoint={endpoint} onLogout={() => void logout()} />}
+        <footer className="main-footer"><span>Victorious AI Studio <i>v0.1</i></span><span><ShieldCheck size={13} /> Private by design · provider keys stay server-side</span><button className="footer-refresh" onClick={() => void refreshAll()}><RefreshCw size={12} /> Last sync {loading ? 'syncing…' : 'now'}</button></footer>
+      </div></div>
+    </main>
+    {selectedTask && <TaskDetailsModal details={selectedTask} busy={taskBusy} onClose={() => setSelectedTask(null)} onAction={(action) => void handleTaskAction(action)} />}
+    {toast && <Toast text={toast.text} kind={toast.kind} onDismiss={() => setToast(null)} />}
+  </div>;
+}
+
+export default App;
