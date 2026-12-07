@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "description": "A self-hosted, OpenAI-compatible AI routing gateway and admin dashboard.",
-  "workspaces": ["apps/api", "apps/web"],
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
   "scripts": {
     "dev": "npm run dev --workspace @vstudio/api & npm run dev --workspace @vstudio/web",
     "dev:api": "npm run dev --workspace @vstudio/api",
@@ -17,5 +20,9 @@
   "engines": {
     "node": ">=22.18.0",
     "npm": ">=10.0.0"
+  },
+  "devDependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21"
   }
 }

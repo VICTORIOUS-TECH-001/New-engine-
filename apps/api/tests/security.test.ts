@@ -16,7 +16,7 @@ describe('credential vault', () => {
   it('rejects a tampered credential envelope', async () => {
     const stored = await encryptCredential('secret-provider-key', key);
     const [version, nonce, ciphertext] = stored.split('.');
-    const replacement = `${ciphertext.slice(0, -1)}${ciphertext.endsWith('A') ? 'B' : 'A'}`;
+    const replacement = `${ciphertext.startsWith('A') ? 'B' : 'A'}${ciphertext.slice(1)}`;
     await expect(decryptCredential(`${version}.${nonce}.${replacement}`, key)).rejects.toThrow();
   });
 });
