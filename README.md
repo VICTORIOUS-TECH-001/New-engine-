@@ -20,6 +20,17 @@ A self-hosted AI gateway and dashboard: one OpenAI-compatible API for multiple a
 - Interactive dark dashboard: endpoint copy bar, provider/model management, connection tests, task playground, active tasks, event feed, usage view, and Fire Counsel integration snippet.
 - Cloudflare Worker/Queue/Cron configuration and a Render Node deployment blueprint.
 
+## Neon service configuration
+
+`neon.ts` declares the requested Neon service configuration. After authenticating the Neon CLI, provision it from the repository root:
+
+```bash
+neon login
+neon deploy
+```
+
+The CLI may write generated connection variables to `.env.local`; that file is ignored by Git and must remain private. The application currently uses PostgreSQL for persistence. Neon Auth, AI Gateway, object storage, Functions, and Realtime are declared for the requested setup but need additional app-level integration before the Studio uses them. For a minimal free MVP, PostgreSQL alone is sufficient; keep the additional services only if you plan to use them.
+
 ## Local development
 
 ### Requirements
@@ -69,12 +80,12 @@ Open the Vite dashboard at `http://localhost:5173`. It proxies `/admin`, `/v1`, 
 
 ## Cloudflare deployment (recommended)
 
-Cloudflare is the recommended first host for this project because the Worker can serve the dashboard/API without an always-on VM, and Queues plus a scheduled recovery sweep give tasks a durable delivery path. Neon remains the PostgreSQL system of record.
+Cloudflare is the recommended first host for this project because the Worker can serve the dashboard/API without an always-on VM, and Queues plus a scheduled recovery sweep give tasks a durable delivery path. Neon remains the PostgreSQL system of record. A custom domain is optional; enable the account's `workers.dev` subdomain for the initial app URL.
 
-1. Build the static dashboard and API bundle from the repository root:
+1. In Cloudflare Workers Builds, use the repository root as the project root. Build the dashboard and API bundle with:
 
    ```bash
-   npm ci
+   npm ci --include=dev
    npm run build
    ```
 
@@ -96,14 +107,13 @@ Cloudflare is the recommended first host for this project because the Worker can
    npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
    ```
 
-4. Deploy from the repository root:
+4. In Cloudflare Workers Builds, set the deploy command to `npm run deploy:cloudflare` from the repository root. Locally, deploy with:
 
    ```bash
-   cd ../..
    npm run deploy:cloudflare
    ```
 
-   `apps/api/wrangler.toml` binds the Worker to the built dashboard assets, the `vstudio-tasks` queue, a dead-letter queue, and a five-minute recovery cron. Review the Wrangler plan limits and queue configuration for your account before public launch.
+   The API workspace deploy script invokes a pinned Wrangler CLI version, so the deploy step does not depend on a globally installed `wrangler` binary. `apps/api/wrangler.toml` binds the Worker to the built dashboard assets, the `vstudio-tasks` queue, a dead-letter queue, and a five-minute recovery cron. Review the Wrangler plan limits and queue configuration for your account before public launch.
 
 5. Visit the deployed Worker URL and sign in. Add provider credentials through the dashboard; never put upstream provider keys in a `wrangler.toml` vars block.
 
