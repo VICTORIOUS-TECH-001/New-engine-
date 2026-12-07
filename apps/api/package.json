@@ -1,0 +1,33 @@
+{
+  "name": "@vstudio/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/node.ts",
+    "start": "node dist/node.js",
+    "start:worker": "node dist/task-worker.js",
+    "build": "tsup src/node.ts src/task-worker.ts --format esm --platform node --target node22 --out-dir dist --clean",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "deploy": "wrangler deploy --config wrangler.toml"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.3",
+    "@neondatabase/serverless": "^0.10.4",
+    "dotenv": "^16.4.7",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.6.16",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261205.1",
+    "@types/node": "^22.10.5",
+    "tsup": "^9.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.1"
+  }
+}
