@@ -319,7 +319,8 @@ admin.post('/providers/:id/test', async (c) => {
     }, {
       model: model.modelId,
       messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
-      maxTokens: 16,
+      // Reasoning models can consume a tiny output budget before returning visible text.
+      maxTokens: 128,
       timeoutMs: 20_000,
     });
     const latencyMs = Date.now() - startedAt;
