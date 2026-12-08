@@ -1,15 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, BookOpen, Check, CheckCircle2,
   ChevronDown, ChevronRight, CircleHelp, Clock3, Copy, Cpu, Database, Eye, EyeOff, FileKey2,
   Flame, FolderKanban, Gauge, Gift, GitBranch, Globe2, Home, KeyRound, LoaderCircle, LockKeyhole,
-  LogOut, Menu, MoreHorizontal, Network, Plus, RefreshCw, Rocket, Search, Send, Settings,
+  LogOut, Menu, MessageCircle, MoreHorizontal, Network, Plus, RefreshCw, Rocket, Search, Send, Settings,
   ShieldCheck, Sparkles, TerminalSquare, Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
 import { api, ApiError } from './lib/api';
-import type { ApiClient, Provider, StudioEvent, StudioTask, Summary, TaskDetails } from './types';
+import type { AdminChatCompletion, ApiClient, ChatRequestMessage, Provider, StudioEvent, StudioTask, Summary, TaskDetails } from './types';
 
-type Page = 'dashboard' | 'providers' | 'tasks' | 'api' | 'settings';
+type Page = 'dashboard' | 'chat' | 'providers' | 'tasks' | 'api' | 'settings';
 
 function formatNumber(value: number): string {
   return new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value);
@@ -76,6 +76,7 @@ function BrandMark({ large = false }: { large?: boolean }) {
 function Sidebar({ page, setPage, mobileOpen, closeMobile, onLogout }: { page: Page; setPage: (page: Page) => void; mobileOpen: boolean; closeMobile: () => void; onLogout: () => void }) {
   const nav: { id: Page; label: string; icon: typeof Home }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: Home },
+    { id: 'chat', label: 'Chat', icon: MessageCircle },
     { id: 'providers', label: 'Provider Pool', icon: Network },
     { id: 'tasks', label: 'Tasks & Relay', icon: FolderKanban },
     { id: 'api', label: 'API Access', icon: KeyRound },
@@ -177,6 +178,165 @@ function TaskPlayground({ providers, onCreated }: { providers: Provider[]; onCre
       <div className="playground-controls"><label className="select-control"><Cpu size={14} /><select value={model} onChange={(event) => setModel(event.target.value)}><option value="auto">Auto-select model</option>{models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select><ChevronDown size={13} /></label><span className="relay-chip"><GitBranch size={13} /> Relay enabled</span></div>
       <button className="button run-button" type="submit" disabled={busy || !prompt.trim()}>{busy ? <LoaderCircle size={17} className="spin" /> : <Send size={16} />} Run task <ArrowRight size={15} /></button>
       {message && <div className={`form-note ${message.includes('could not') ? 'error' : ''}`}>{message}</div>}
+    </form>
+  </section>;
+}
+
+type StudioChatMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  provider?: string;
+  model?: string;
+  finishReason?: string;
+};
+
+const chatSuggestions = [
+  'Explain a complex idea in simple terms',
+  'Help me brainstorm a practical project',
+  'Write a short Python utility and explain it',
+];
+
+function isCoolingDown(until: string | null): boolean {
+  return Boolean(until && Date.parse(until) > Date.now());
+}
+
+function ChatPage({ providers, onManageProviders }: { providers: Provider[]; onManageProviders: () => void }) {
+  const [messages, setMessages] = useState<StudioChatMessage[]>([]);
+  const [model, setModel] = useState('auto');
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const requestInFlight = useRef(false);
+  const modelGroups = useMemo(() => providers
+    .filter((provider) => provider.enabled && provider.freeTier
+      && ['healthy', 'cooldown'].includes(provider.health)
+      && !isCoolingDown(provider.cooldownUntil))
+    .map((provider) => ({
+      id: provider.id,
+      name: provider.name,
+      models: provider.models.filter((item) => item.enabled && !isCoolingDown(item.cooldownUntil)).map((item) => ({
+        id: `${provider.providerKey}/${item.modelId}`,
+        name: item.displayName || item.modelId,
+      })),
+    }))
+    .filter((provider) => provider.models.length > 0), [providers]);
+  const hasModels = modelGroups.length > 0;
+
+  useEffect(() => {
+    const transcript = transcriptRef.current;
+    if (transcript) transcript.scrollTo({ top: transcript.scrollHeight, behavior: 'smooth' });
+  }, [messages, busy, error]);
+
+  const requestAssistantReply = async (thread: StudioChatMessage[]): Promise<StudioChatMessage> => {
+    const requestMessages: ChatRequestMessage[] = thread.map(({ role, content }) => ({ role, content }));
+    const response = await api<AdminChatCompletion>('/admin/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model, messages: requestMessages }),
+    });
+    const choice = response.choices[0];
+    if (!choice?.message?.content?.trim()) throw new Error('The selected model returned an empty response.');
+    return {
+      id: `assistant-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      role: 'assistant',
+      content: choice.message.content,
+      provider: response.provider,
+      model: response.model,
+      finishReason: choice.finish_reason,
+    };
+  };
+
+  const runThread = async (thread: StudioChatMessage[]) => {
+    if (requestInFlight.current) return;
+    requestInFlight.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const reply = await requestAssistantReply(thread);
+      setMessages([...thread, reply]);
+    } catch (value) {
+      setError(value instanceof Error ? value.message : 'The model could not complete this reply.');
+    } finally {
+      requestInFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const content = draft.trim();
+    if (!content || !hasModels || busy || requestInFlight.current) return;
+    const thread = [...messages, {
+      id: `user-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      role: 'user' as const,
+      content,
+    }];
+    setMessages(thread);
+    setDraft('');
+    void runThread(thread);
+  };
+
+  const retryLastMessage = () => {
+    if (!busy && messages.at(-1)?.role === 'user') void runThread(messages);
+  };
+
+  const startNewChat = () => {
+    if (busy) return;
+    setMessages([]);
+    setDraft('');
+    setError('');
+  };
+
+  const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.currentTarget.form?.requestSubmit();
+    }
+  };
+
+  return <section className="panel chat-panel">
+    <div className="chat-toolbar">
+      <div className="chat-model-field">
+        <label className="chat-model-caption" htmlFor="chat-model"><Cpu size={15} />Model</label>
+        <select id="chat-model" className="form-select chat-model-select" value={model} onChange={(event) => setModel(event.target.value)} disabled={busy}>
+          <option value="auto">Auto · any healthy free model</option>
+          {modelGroups.map((group) => <optgroup key={group.id} label={group.name}>
+            {group.models.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </optgroup>)}
+        </select>
+      </div>
+      <div className="chat-toolbar-actions"><span><ShieldCheck size={14} />Private admin session</span><button className="button outline small-button" type="button" onClick={startNewChat} disabled={busy}><Plus size={14} />New chat</button></div>
+    </div>
+
+    {!hasModels && <div className="chat-provider-alert"><div><strong>No healthy free-tier model is ready yet.</strong><span>Add OpenRouter or another provider, then test its connection to enable it here.</span></div><button className="button primary small-button" type="button" onClick={onManageProviders}><Plus size={14} />Configure a model</button></div>}
+
+    <div className="chat-transcript" ref={transcriptRef} role="log" aria-live="polite" aria-label="Chat messages">
+      {!messages.length && hasModels && <div className="chat-empty-state">
+        <div className="chat-empty-mark"><Sparkles size={22} /></div>
+        <h2>What would you like to work on?</h2>
+        <p>Chat with your configured models. Switch models at any time between conversations.</p>
+        <div className="chat-suggestions">{chatSuggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => setDraft(suggestion)}>{suggestion}<ArrowRight size={14} /></button>)}</div>
+      </div>}
+      {messages.map((message) => <article className={`chat-message ${message.role}`} key={message.id}>
+        <div className={`chat-avatar ${message.role}`}>{message.role === 'assistant' ? <Sparkles size={15} /> : <span>You</span>}</div>
+        <div className="chat-message-body">
+          <div className="chat-message-heading"><strong>{message.role === 'assistant' ? 'Assistant' : 'You'}</strong>{message.role === 'assistant' && message.provider && <span>{message.provider} · {message.model}</span>}</div>
+          <div className="chat-message-content">{message.content}</div>
+          {message.role === 'assistant' && message.finishReason === 'length' && <div className="chat-truncated-note">This reply reached the model's output limit.</div>}
+        </div>
+      </article>)}
+      {busy && <article className="chat-message assistant"><div className="chat-avatar assistant"><Sparkles size={15} /></div><div className="chat-message-body"><div className="chat-message-heading"><strong>Assistant</strong><span>{model === 'auto' ? 'Auto routing' : 'Selected model'}</span></div><div className="chat-thinking"><LoaderCircle size={15} className="spin" />Thinking…</div></div></article>}
+      {error && <div className="chat-error" role="alert"><TriangleAlert size={16} /><span>{error}</span>{messages.at(-1)?.role === 'user' && <button type="button" onClick={retryLastMessage} disabled={busy}>Retry</button>}</div>}
+      <div className="chat-scroll-anchor" />
+    </div>
+
+    <form className="chat-composer" onSubmit={submit}>
+      <div className="chat-input-wrap">
+        <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={handleComposerKeyDown} placeholder={hasModels ? 'Message your model…' : 'Connect and test a provider to start chatting'} rows={2} maxLength={100_000} disabled={!hasModels || busy} aria-label="Message" />
+        <button className="chat-send-button" type="submit" disabled={!draft.trim() || !hasModels || busy} aria-label="Send message">{busy ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}</button>
+      </div>
+      <div className="chat-composer-footer"><span>Enter to send · Shift+Enter for a new line</span><span>{model === 'auto' ? 'Auto route' : 'Selected model'} · authorized free-tier routes</span></div>
     </form>
   </section>;
 }
@@ -292,12 +452,12 @@ function RotateProviderKeyModal({ provider, onClose, onRotated, notify }: { prov
 }
 
 function AddProviderModal({ onClose, onCreated, notify }: { onClose: () => void; onCreated: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void }) {
-  const [providerKey, setProviderKey] = useState('groq');
-  const [name, setName] = useState('Groq');
+  const [providerKey, setProviderKey] = useState('openrouter');
+  const [name, setName] = useState('OpenRouter');
   const [adapter, setAdapter] = useState<'openai-compatible' | 'gemini'>('openai-compatible');
-  const [baseUrl, setBaseUrl] = useState('https://api.groq.com/openai/v1');
+  const [baseUrl, setBaseUrl] = useState('https://openrouter.ai/api/v1');
   const [apiKey, setApiKey] = useState('');
-  const [models, setModels] = useState('llama-3.3-70b-versatile');
+  const [models, setModels] = useState('openrouter/free');
   const [freeTier, setFreeTier] = useState(true);
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -305,7 +465,7 @@ function AddProviderModal({ onClose, onCreated, notify }: { onClose: () => void;
     groq: { name: 'Groq', key: 'groq', url: 'https://api.groq.com/openai/v1', adapter: 'openai-compatible', model: 'llama-3.3-70b-versatile' },
     cerebras: { name: 'Cerebras', key: 'cerebras', url: 'https://api.cerebras.ai/v1', adapter: 'openai-compatible', model: 'llama-3.3-70b' },
     mistral: { name: 'Mistral', key: 'mistral', url: 'https://api.mistral.ai/v1', adapter: 'openai-compatible', model: 'mistral-small-latest' },
-    openrouter: { name: 'OpenRouter', key: 'openrouter', url: 'https://openrouter.ai/api/v1', adapter: 'openai-compatible', model: 'meta-llama/llama-3.3-70b-instruct:free' },
+    openrouter: { name: 'OpenRouter', key: 'openrouter', url: 'https://openrouter.ai/api/v1', adapter: 'openai-compatible', model: 'openrouter/free' },
     nvidia: { name: 'NVIDIA NIM', key: 'nvidia', url: 'https://integrate.api.nvidia.com/v1', adapter: 'openai-compatible', model: 'meta/llama-3.3-70b-instruct' },
     sambanova: { name: 'SambaNova', key: 'sambanova', url: 'https://api.sambanova.ai/v1', adapter: 'openai-compatible', model: 'Meta-Llama-3.3-70B-Instruct' },
     gemini: { name: 'Google Gemini', key: 'gemini', url: '', adapter: 'gemini', model: 'gemini-2.5-flash' },
@@ -331,6 +491,7 @@ function AddProviderModal({ onClose, onCreated, notify }: { onClose: () => void;
       <div className="form-grid two"><label className="field-label">Display name<input className="form-input" value={name} onChange={(event) => setName(event.target.value)} required /></label><label className="field-label">Provider slug<input className="form-input" value={providerKey} onChange={(event) => setProviderKey(event.target.value.toLowerCase().replace(/[^a-z0-9_-]/gu, '-'))} required /></label></div>
       <label className="field-label">Adapter<select className="form-select" value={adapter} onChange={(event) => setAdapter(event.target.value as 'openai-compatible' | 'gemini')}><option value="openai-compatible">OpenAI-compatible API</option><option value="gemini">Google Gemini API</option></select></label>
       {adapter === 'openai-compatible' && <label className="field-label">API base URL<input className="form-input" type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" required /><small>Use the provider's OpenAI-compatible base URL, without /chat/completions.</small></label>}
+      {providerKey === 'openrouter' && <div className="provider-preset-note"><strong>OpenRouter free-model setup</strong><p>The default <code>openrouter/free</code> model selects from OpenRouter's currently available free models. For a fixed reasoning model, enter an exact <code>:free</code> ID from the catalog, such as <code>deepseek/deepseek-r1-0528:free</code> if it is still listed there. Rosters and limits change; do not add paid model fallbacks.</p><a href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">Create an OpenRouter API key <ArrowUpRight size={13} /></a></div>}
       <label className="field-label">Provider API key<div className="secret-input"><input className="form-input" type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password" placeholder="Paste provider key" required /><button type="button" className="icon-button" onClick={() => setShowKey((value) => !value)}>{showKey ? <EyeOff size={16} /> : <Eye size={16} />}</button></div></label>
       <label className="field-label">Model IDs<textarea className="form-textarea" value={models} onChange={(event) => setModels(event.target.value)} rows={3} placeholder="One model per line" required /><small>Model availability and free quotas are controlled by each provider; verify their current terms.</small></label>
       <label className="checkbox-row"><input type="checkbox" checked={freeTier} onChange={(event) => setFreeTier(event.target.checked)} /><span><strong>Authorized free-tier connection</strong><small>Only checked free-tier providers are eligible for routing.</small></span></label>
@@ -498,6 +659,7 @@ function App() {
 
   const pageNames: Record<Page, { title: string; subtitle: string }> = {
     dashboard: { title: 'Your AI command center', subtitle: 'Monitor routing, tasks and provider health in one place.' },
+    chat: { title: 'Chat with models', subtitle: 'A private, multi-turn chat using your configured free-tier models.' },
     providers: { title: 'Provider pool', subtitle: 'Connect and manage authorized free-tier providers.' },
     tasks: { title: 'Tasks & relay', subtitle: 'Persistent execution, checkpoints and safe model handoffs.' },
     api: { title: 'API access', subtitle: 'Secure app credentials and integration details.' },
@@ -510,6 +672,7 @@ function App() {
       <div className="content-scroll"><div className="content-wrap">
         <div className="welcome-row"><div><span className="eyebrow">{page === 'dashboard' ? 'MONDAY · YOUR STUDIO' : 'VICTORIOUS AI STUDIO'}</span><h1>{pageNames[page].title}</h1><p>{pageNames[page].subtitle}</p></div>{page === 'dashboard' && <div className="live-indicator"><i /> System live <span>·</span> {providers.length} providers</div>}</div>
         {page === 'dashboard' && <><EndpointBar endpoint={endpoint} /><DashboardPage summary={summary} onManage={() => setPage('providers')} onTaskCreated={async () => { await refreshSummary(); notify('Task queued for execution.'); }} onViewAll={() => setPage('tasks')} onSelectTask={(id) => void openTask(id)} onApi={() => setPage('api')} /></>}
+        {page === 'chat' && <ChatPage providers={providers} onManageProviders={() => setPage('providers')} />}
         {page === 'providers' && <ProviderPage providers={providers} refresh={refreshSummary} notify={notify} />}
         {page === 'tasks' && <TasksPage tasks={allTasks} refresh={async () => { await Promise.all([refreshTasks(), refreshSummary()]); }} onSelect={(id) => void openTask(id)} notify={notify} />}
         {page === 'api' && <ApiAccessPage clients={clients} refresh={refreshClients} notify={notify} endpoint={endpoint} />}

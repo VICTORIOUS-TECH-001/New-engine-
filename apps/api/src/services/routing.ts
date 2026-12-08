@@ -10,7 +10,11 @@ import { createId } from '../utils/id.js';
 import { logEvent } from './events.js';
 
 export class ProviderPoolError extends HttpError {
-  constructor(message: string, public readonly retryAfterSeconds = 30) {
+  constructor(
+    message: string,
+    public readonly retryAfterSeconds = 30,
+    public readonly noEligibleCandidates = false,
+  ) {
     super(503, message, 'provider_pool_unavailable');
     this.name = 'ProviderPoolError';
   }
@@ -121,6 +125,7 @@ export async function runRoutedCompletion(
     throw new ProviderPoolError(
       'No healthy, enabled free-tier model is currently eligible for this request.',
       secondsUntil(soonest),
+      true,
     );
   }
 
