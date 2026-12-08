@@ -24,6 +24,11 @@ export function continueMessages(original: ChatMessage[], partialOutput: string)
 
 export function joinContinuation(previous: string, continuation: string): string {
   if (!previous) return continuation;
+  // Some models restart from the beginning of the checkpoint instead of the
+  // truncation boundary. Strip that full echo before checking a short boundary.
+  if (continuation.slice(0, previous.length).toLocaleLowerCase() === previous.toLocaleLowerCase()) {
+    return previous + continuation.slice(previous.length);
+  }
   const maxOverlap = Math.min(800, previous.length, continuation.length);
   for (let overlap = maxOverlap; overlap >= 8; overlap -= 1) {
     if (previous.slice(-overlap).toLocaleLowerCase() === continuation.slice(0, overlap).toLocaleLowerCase()) {
@@ -36,6 +41,24 @@ export function joinContinuation(previous: string, continuation: string): string
     && /[\p{L}\p{N}]$/u.test(previous)
     && /^[\p{L}\p{N}]/u.test(continuation) ? ' ' : '';
   return `${previous}${separator}${continuation}`;
+}
+
+export async function runContinuationWithFallback<T>(
+  route: (skipConnectionIds: Set<string>) => Promise<T>,
+  skipConnectionIds: Set<string>,
+  onFallback?: () => void | Promise<void>,
+): Promise<{ result: T; usedFallback: boolean }> {
+  try {
+    return { result: await route(skipConnectionIds), usedFallback: false };
+  } catch (error) {
+    // A continuation first tries a different provider. If that filtered pool
+    // cannot serve the selected model, reopen the route set and continue from
+    // the checkpoint rather than failing just because the previous connection
+    // was the only eligible one.
+    if (!(error instanceof ProviderPoolError) || !error.noEligibleCandidates || skipConnectionIds.size === 0) throw error;
+    await onFallback?.();
+    return { result: await route(new Set()), usedFallback: true };
+  }
 }
 
 async function getLatestCheckpoint(db: Database, taskId: string) {
@@ -132,15 +155,25 @@ export async function executeTask(env: RuntimeEnv, taskId: string): Promise<Task
         updatedAt: new Date(),
       }).where(eq(tasks.id, taskId));
 
-      const routed = await runRoutedCompletion(db, env, {
+      const route = (skipConnectionIds: Set<string>) => runRoutedCompletion(db, env, {
         modelAlias: claimed.modelAlias,
         messages: partialOutput ? continueMessages(payload.messages, partialOutput) : payload.messages,
         temperature: payload.temperature,
         maxTokens: payload.max_tokens,
         taskId,
         clientId: claimed.clientId,
-        skipConnectionIds: excludedConnections,
+        skipConnectionIds,
       });
+      const routed = partialOutput
+        ? (await runContinuationWithFallback(route, excludedConnections, async () => {
+          await logEvent(db, taskId, 'relay_route_fallback', 'No alternate provider was eligible for this continuation; retrying from the saved checkpoint with prior routes enabled.', {
+            model: claimed.modelAlias,
+            relayCount,
+            skipConnectionIds: Array.from(excludedConnections),
+            partialOutputChars: partialOutput.length,
+          });
+        })).result
+        : await route(excludedConnections);
       const [afterProvider] = await db.select({ status: tasks.status }).from(tasks).where(eq(tasks.id, taskId)).limit(1);
       if (!afterProvider || afterProvider.status === 'CANCELLED') return { retry: false };
       partialOutput = joinContinuation(partialOutput, routed.completion.content);

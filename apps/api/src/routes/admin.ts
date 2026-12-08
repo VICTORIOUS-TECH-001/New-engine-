@@ -15,6 +15,7 @@ import { HttpError } from '../utils/errors.js';
 import { validateProviderBaseUrl } from '../utils/provider-url.js';
 import { createId, randomSecret } from '../utils/id.js';
 import { logAudit, logEvent } from '../services/events.js';
+import { runRoutedCompletion } from '../services/routing.js';
 import { dispatchTask, prepareManualTaskResume } from '../services/tasks.js';
 
 const admin = new Hono<{ Bindings: RuntimeEnv }>();
@@ -45,6 +46,15 @@ const adminTaskSchema = z.object({
   temperature: z.number().min(0).max(2).optional(),
   max_tokens: z.number().int().min(1).max(8192).optional(),
   max_relay_hops: z.number().int().min(0).max(4).optional().default(2),
+});
+const adminChatSchema = z.object({
+  model: z.string().trim().min(1).max(200).optional().default('auto'),
+  messages: z.array(z.object({
+    role: z.enum(['system', 'user', 'assistant']),
+    content: z.string().min(1).max(100_000),
+  })).min(1).max(100),
+  temperature: z.number().min(0).max(2).optional(),
+  max_tokens: z.number().int().min(1).max(8192).optional(),
 });
 
 function getDatabase(env: RuntimeEnv): Database {
@@ -160,6 +170,48 @@ admin.use('*', async (c, next) => {
   const authenticated = await verifyAdminSession(getCookie(c, ADMIN_COOKIE), c.env.ADMIN_SESSION_SECRET);
   if (!authenticated) return c.json({ error: { code: 'admin_auth_required', message: 'Administrator sign-in is required.' } }, 401);
   return next();
+});
+
+admin.post('/chat/completions', async (c) => {
+  const parsed = adminChatSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) throw new HttpError(400, 'Invalid chat request.', 'invalid_request', parsed.error.flatten());
+  const input = parsed.data;
+  const db = getDatabase(c.env);
+  const requestId = createId('req');
+  const startedAt = Date.now();
+  await db.insert(apiRequests).values({ id: requestId, route: '/admin/chat/completions', status: 'pending' });
+
+  try {
+    const routed = await runRoutedCompletion(db, c.env, {
+      modelAlias: input.model,
+      messages: input.messages as ChatMessage[],
+      temperature: input.temperature,
+      maxTokens: input.max_tokens,
+    });
+    await db.update(apiRequests).set({ status: 'success', latencyMs: Date.now() - startedAt })
+      .where(eq(apiRequests.id, requestId));
+    return c.json({
+      id: `chatcmpl_${crypto.randomUUID().replaceAll('-', '')}`,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: routed.modelId,
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: routed.completion.content },
+        finish_reason: routed.completion.finishReason ?? 'stop',
+      }],
+      usage: {
+        prompt_tokens: routed.completion.usage.promptTokens,
+        completion_tokens: routed.completion.usage.completionTokens,
+        total_tokens: routed.completion.usage.totalTokens,
+      },
+      provider: routed.providerKey,
+    });
+  } catch (error) {
+    await db.update(apiRequests).set({ status: 'failed', latencyMs: Date.now() - startedAt })
+      .where(eq(apiRequests.id, requestId));
+    throw error;
+  }
 });
 
 admin.get('/summary', async (c) => {

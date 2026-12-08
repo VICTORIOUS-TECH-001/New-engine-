@@ -77,6 +77,25 @@ export type Summary = {
   requestTrend: number[];
 };
 
+export type ChatRequestMessage = {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+};
+
+export type AdminChatCompletion = {
+  id: string;
+  object: 'chat.completion';
+  created: number;
+  model: string;
+  provider: string;
+  choices: {
+    index: number;
+    message: { role: 'assistant'; content: string };
+    finish_reason: string;
+  }[];
+  usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+};
+
 export type TaskDetails = {
   task: StudioTask & { payload: { messages: { role: string; content: string }[] } };
   attempts: {
