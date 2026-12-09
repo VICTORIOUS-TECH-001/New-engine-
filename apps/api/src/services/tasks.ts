@@ -1,11 +1,10 @@
-import { and, desc, eq, inArray, isNull, lt, ne, or } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lt, ne, or } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { createDatabase } from '../db/client.js';
 import { apiRequests, taskCheckpoints, tasks } from '../db/schema.js';
 import type { RuntimeEnv } from '../env.js';
 import type { ChatMessage, TaskPayload } from '../db/schema.js';
 import { HttpError } from '../utils/errors.js';
-import { createId } from '../utils/id.js';
 import { logEvent, saveCheckpoint } from './events.js';
 import { ProviderPoolError, runRoutedCompletion } from './routing.js';
 
@@ -24,8 +23,6 @@ export function continueMessages(original: ChatMessage[], partialOutput: string)
 
 export function joinContinuation(previous: string, continuation: string): string {
   if (!previous) return continuation;
-  // Some models restart from the beginning of the checkpoint instead of the
-  // truncation boundary. Strip that full echo before checking a short boundary.
   if (continuation.slice(0, previous.length).toLocaleLowerCase() === previous.toLocaleLowerCase()) {
     return previous + continuation.slice(previous.length);
   }
@@ -51,10 +48,6 @@ export async function runContinuationWithFallback<T>(
   try {
     return { result: await route(skipConnectionIds), usedFallback: false };
   } catch (error) {
-    // A continuation first tries a different provider. If that filtered pool
-    // cannot serve the selected model, reopen the route set and continue from
-    // the checkpoint rather than failing just because the previous connection
-    // was the only eligible one.
     if (!(error instanceof ProviderPoolError) || !error.noEligibleCandidates || skipConnectionIds.size === 0) throw error;
     await onFallback?.();
     return { result: await route(new Set()), usedFallback: true };
@@ -223,7 +216,7 @@ export async function executeTask(env: RuntimeEnv, taskId: string): Promise<Task
           error: limitMessage,
           retryAt: null,
           updatedAt: new Date(),
-        }).where(and(eq(tasks.id, taskId), ne(tasks.status, 'CANCELLED')));
+        }).where(and(eq(tasks.id, taskId), ne(tasks.status, 'CANCELLED'))).returning({ id: tasks.id });
         await updateRequestStatus(db, taskId, 'failed');
         await logEvent(db, taskId, 'relay_limit_reached', limitMessage, { relayCount, maxRelayHops: claimed.maxRelayHops });
         return { retry: false };
@@ -291,7 +284,6 @@ export async function dispatchTask(env: RuntimeEnv, taskId: string, waitUntil?: 
   }
   const work = executeTask(env, taskId).then((result) => {
     if (result.retry) {
-      // The Node recovery poller is the durable fallback; this timer is a fast path.
       setTimeout(() => {
         void dispatchTask(env, taskId).catch((error: unknown) => console.error('Task retry dispatch failed:', error));
       }, Math.max(1, result.retryAfterSeconds ?? 15) * 1000);
@@ -301,27 +293,44 @@ export async function dispatchTask(env: RuntimeEnv, taskId: string, waitUntil?: 
   else void work.catch((error: unknown) => console.error('Task execution failed:', error));
 }
 
+/**
+ * Recovery sweeps must never steal work from a healthy in-flight dispatch, so freshly queued
+ * tasks get a grace period before they become eligible again. Exported so the guarantees can
+ * be asserted in tests.
+ */
+export const QUEUED_RECOVERY_GRACE_MS = 15_000;
+export const RUNNING_STALE_MS = 5 * 60_000;
+
 export async function recoverQueuedTasks(env: RuntimeEnv, limit = 20): Promise<number> {
   if (!env.DATABASE_URL) return 0;
   const db = createDatabase(env.DATABASE_URL);
   const now = new Date();
-  const staleRunning = new Date(Date.now() - 5 * 60_000);
-  const pending = await db.select({ id: tasks.id }).from(tasks)
+  const staleQueued = new Date(Date.now() - QUEUED_RECOVERY_GRACE_MS);
+  const staleRunning = new Date(Date.now() - RUNNING_STALE_MS);
+  const pending = await db.select({ id: tasks.id, status: tasks.status }).from(tasks)
     .where(or(
-      eq(tasks.status, 'QUEUED'),
+      and(eq(tasks.status, 'QUEUED'), lt(tasks.updatedAt, staleQueued)),
       and(eq(tasks.status, 'RETRY_WAIT'), or(isNull(tasks.retryAt), lt(tasks.retryAt, now))),
       and(eq(tasks.status, 'RUNNING'), lt(tasks.updatedAt, staleRunning)),
     ))
-    .orderBy(desc(tasks.createdAt))
+    .orderBy(asc(tasks.createdAt))
     .limit(limit);
   let recovered = 0;
   for (const task of pending) {
-    const [reset] = await db.update(tasks).set({ status: 'QUEUED', currentStage: 'recovered', retryAt: null, updatedAt: new Date() })
-      .where(and(eq(tasks.id, task.id), inArray(tasks.status, ['QUEUED', 'RETRY_WAIT', 'RUNNING'])))
+    const [reset] = await db.update(tasks).set({
+      status: 'QUEUED',
+      currentStage: task.status === 'QUEUED' ? 'queued' : 'recovered',
+      retryAt: null,
+      updatedAt: new Date(),
+    })
+      .where(and(eq(tasks.id, task.id), eq(tasks.status, task.status)))
       .returning({ id: tasks.id });
     if (reset) {
-      if (env.TASK_QUEUE) await env.TASK_QUEUE.send({ taskId: task.id });
-      else await executeTask(env, task.id);
+      if (env.TASK_QUEUE) {
+        await env.TASK_QUEUE.send({ taskId: task.id });
+      } else {
+        void executeTask(env, task.id).catch((error: unknown) => console.error('Recovered task failed:', error));
+      }
       recovered += 1;
     }
   }

@@ -3,11 +3,14 @@ import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, BookOpen, Check, CheckCircle2,
   ChevronDown, ChevronRight, CircleHelp, Clock3, Copy, Cpu, Database, Eye, EyeOff, FileKey2,
   Flame, FolderKanban, Gauge, Gift, GitBranch, Globe2, Home, KeyRound, LoaderCircle, LockKeyhole,
-  LogOut, Menu, MessageCircle, MoreHorizontal, Network, Plus, RefreshCw, Rocket, Search, Send, Settings,
-  ShieldCheck, Sparkles, TerminalSquare, Trash2, TriangleAlert, X, Zap,
+  LogOut, Mail, Menu, MessageCircle, MoreHorizontal, Network, Plus, RefreshCw, Rocket, RotateCcw, Search,
+  Send, Settings, ShieldCheck, Sparkles, TerminalSquare, Trash2, TriangleAlert, X, Zap,
 } from 'lucide-react';
 import { api, ApiError } from './lib/api';
-import type { AdminChatCompletion, ApiClient, ChatRequestMessage, Provider, StudioEvent, StudioTask, Summary, TaskDetails } from './types';
+import type {
+  AdminAlertRecord, AdminChatCompletion, ApiClient, ChatRequestMessage, Provider, ProviderModel,
+  SettingsResponse, StudioEvent, StudioTask, Summary, TaskDetails,
+} from './types';
 
 type Page = 'dashboard' | 'chat' | 'providers' | 'tasks' | 'api' | 'settings';
 
@@ -32,6 +35,44 @@ function StatusPill({ status }: { status: string }) {
     : ['running', 'processing', 'queued', 'retry_wait', 'checkpointed', 'unknown'].includes(tone) ? 'info'
       : ['failed', 'invalid', 'error', 'cancelled'].includes(tone) ? 'danger' : 'muted';
   return <span className={`status-pill ${kind}`}><i />{prettyStatus(status)}</span>;
+}
+
+/**
+ * A model is "in trouble" whenever its recorded health leaves the healthy state or a
+ * cooldown window is still open. The label is written in plain language so the operator can
+ * see immediately why the router skipped it, instead of decoding a status code.
+ */
+function modelIssue(model: ProviderModel): { tone: string; label: string } | null {
+  const cooling = Boolean(model.cooldownUntil && Date.parse(model.cooldownUntil) > Date.now());
+  const secondsLeft = cooling && model.cooldownUntil
+    ? Math.max(1, Math.ceil((Date.parse(model.cooldownUntil) - Date.now()) / 1000))
+    : 0;
+  switch (model.health) {
+    case 'out_of_tokens':
+      return { tone: 'out_of_tokens', label: 'Out of tokens / quota reached' };
+    case 'rate_limited':
+      return { tone: 'rate_limited', label: cooling ? `Rate limited · retry in ${secondsLeft}s` : 'Rate limited by provider' };
+    case 'timeout':
+      return { tone: 'timeout', label: 'Stuck / not responding (30s timeout)' };
+    case 'invalid':
+      return { tone: 'invalid', label: 'Invalid or rejected API key' };
+    case 'error':
+      return { tone: 'error', label: model.statusMessage || 'Provider error' };
+    default:
+      if (cooling) return { tone: 'rate_limited', label: `Cooling down · ${secondsLeft}s` };
+      if (model.failureCount > 0 && model.lastError) return { tone: 'error', label: model.lastError };
+      return null;
+  }
+}
+
+function ModelIssueBadge({ model }: { model: ProviderModel }) {
+  const issue = modelIssue(model);
+  if (!issue) return <span className="model-issue-badge healthy"><Check size={10} /> Ready</span>;
+  return <span className={`model-issue-badge ${issue.tone}`} title={model.lastError ?? issue.label}><TriangleAlert size={10} />{issue.label}</span>;
+}
+
+function loginMessage(value: unknown, fallback: string): string {
+  return value instanceof Error && value.message ? value.message : fallback;
 }
 
 function LoginScreen({ onLogin }: { onLogin: () => void }) {
@@ -73,7 +114,7 @@ function BrandMark({ large = false }: { large?: boolean }) {
   return <div className={`brand-mark ${large ? 'large' : ''}`}><span className="brand-glyph">V</span><div><strong>Victorious</strong><strong>AI Studio</strong><small>One URL. Unlimited AI.</small></div></div>;
 }
 
-function Sidebar({ page, setPage, mobileOpen, closeMobile, onLogout }: { page: Page; setPage: (page: Page) => void; mobileOpen: boolean; closeMobile: () => void; onLogout: () => void }) {
+function Sidebar({ page, setPage, mobileOpen, closeMobile, onLogout, activeTasks, systemHealthy }: { page: Page; setPage: (page: Page) => void; mobileOpen: boolean; closeMobile: () => void; onLogout: () => void; activeTasks: number; systemHealthy: boolean }) {
   const nav: { id: Page; label: string; icon: typeof Home }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: Home },
     { id: 'chat', label: 'Chat', icon: MessageCircle },
@@ -89,13 +130,13 @@ function Sidebar({ page, setPage, mobileOpen, closeMobile, onLogout }: { page: P
       <div className="workspace-switch"><span className="workspace-avatar">V</span><span><b>Studio workspace</b><small>Owner account</small></span><ChevronDown size={14} /></div>
       <div className="nav-label">WORKSPACE</div>
       <nav className="main-nav">
-        {nav.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${page === id ? 'active' : ''}`} onClick={() => { setPage(id); closeMobile(); }}><Icon size={18} strokeWidth={1.8} /><span>{label}</span>{id === 'tasks' && <span className="nav-count">{0}</span>}</button>)}
+        {nav.map(({ id, label, icon: Icon }) => <button key={id} className={`nav-item ${page === id ? 'active' : ''}`} onClick={() => { setPage(id); closeMobile(); }}><Icon size={18} strokeWidth={1.8} /><span>{label}</span>{id === 'tasks' && activeTasks > 0 && <span className="nav-count">{activeTasks}</span>}</button>)}
       </nav>
       <div className="nav-label second">TOOLS</div>
       <a className="nav-item nav-link" href="https://platform.openai.com/docs/api-reference" target="_blank" rel="noreferrer"><BookOpen size={18} strokeWidth={1.8} /><span>API reference</span><ArrowUpRight size={13} /></a>
       <a className="nav-item nav-link" href="https://developers.cloudflare.com/workers/" target="_blank" rel="noreferrer"><Globe2 size={18} strokeWidth={1.8} /><span>Deployment guide</span><ArrowUpRight size={13} /></a>
       <div className="sidebar-spacer" />
-      <div className="system-card"><div className="system-icon"><span /></div><div><b>System status</b><small>All systems operational</small></div><span className="live-dot" /></div>
+      <div className="system-card"><div className="system-icon"><span /></div><div><b>System status</b><small>{systemHealthy ? 'All systems operational' : 'Degraded · models need attention'}</small></div><span className="live-dot" /></div>
       <div className="sidebar-footer"><div className="footer-crown">✦</div><strong>Build. Orchestrate. Succeed.</strong><span>Secure provider routing, built for you.</span></div>
       <button className="sidebar-logout" onClick={onLogout}><LogOut size={15} /> Sign out</button>
     </aside>
@@ -142,7 +183,7 @@ function ProviderStatus({ providers, onManage }: { providers: Provider[]; onMana
       const enabledModels = provider.models.filter((model) => model.enabled);
       const status = provider.health === 'healthy' ? 'Healthy' : provider.health === 'invalid' ? 'Needs attention' : provider.health === 'cooldown' ? 'Cooling down' : 'Not tested';
       const fill = provider.health === 'healthy' ? 96 : provider.health === 'invalid' ? 22 : provider.health === 'cooldown' ? 48 : 70;
-      return <div className="provider-health-row" key={provider.id}><div className="provider-row-top"><span className={`provider-symbol provider-${index % 5}`}>{provider.name.slice(0, 1)}</span><strong>{provider.name}</strong><span className={`health-label ${provider.health === 'healthy' ? 'healthy' : ''}`}>{status}</span></div><div className="health-progress"><span className={`progress-${index % 5}`} style={{ width: `${fill}%` }} /></div><div className="provider-row-meta"><span>{enabledModels.length} model{enabledModels.length === 1 ? '' : 's'} · {provider.adapter === 'gemini' ? 'Gemini API' : 'OpenAI-compatible'}</span><span>{provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs ? `${provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs} ms` : '—'}</span></div></div>;
+      return <div className="provider-health-row" key={provider.id}><div className="provider-row-top"><span className={`provider-symbol provider-${index % 5}`}>{provider.name.slice(0, 1)}</span><strong>{provider.name}</strong><span className={`health-label ${provider.health === 'healthy' ? 'healthy' : ''}`}>{status}</span></div><div className="health-progress"><span className={`progress-${index % 5}`} style={{ width: `${fill}%` }} /></div><div className="provider-row-meta"><span>{enabledModels.length} model{enabledModels.length === 1 ? '' : 's'} · {provider.adapter === 'gemini' ? 'Gemini API' : 'OpenAI-compatible'}</span><span>{provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs ? `${provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs} ms` : '—'}</span></div>{provider.models.filter((model) => model.enabled && modelIssue(model)).slice(0, 2).map((model) => <div className="provider-row-issue" key={model.id}><ModelIssueBadge model={model} /><span>{model.displayName || model.modelId}</span></div>)}</div>;
     })}</div>}
     <div className="provider-status-footer"><span><i className="live-dot" /> {active.length} active connection{active.length === 1 ? '' : 's'}</span><span>Free tier only</span></div>
   </section>;
@@ -150,34 +191,57 @@ function ProviderStatus({ providers, onManage }: { providers: Provider[]; onMana
 
 function Share2Icon() { return <Network size={16} />; }
 
+const playgroundModes = [
+  { id: 'chat', label: 'Chat', icon: MessageIcon, hint: 'Write a prompt or task for your AI provider…', prefix: '' },
+  { id: 'code', label: 'Code', icon: TerminalSquare, hint: 'Describe the code you want written, reviewed or fixed…', prefix: 'Write production-ready code for the following. Explain the key decisions briefly:\n\n' },
+  { id: 'analysis', label: 'Analysis', icon: Eye, hint: 'Describe what should be analysed, compared or summarised…', prefix: 'Analyse the following carefully. Give a structured breakdown with clear conclusions:\n\n' },
+] as const;
+
+type PlaygroundMode = (typeof playgroundModes)[number]['id'];
+
 function TaskPlayground({ providers, onCreated }: { providers: Provider[]; onCreated: (task: StudioTask) => void }) {
   const [prompt, setPrompt] = useState('');
   const [model, setModel] = useState('auto');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  const models = providers.flatMap((provider) => provider.models.filter((item) => item.enabled).map((item) => ({ id: `${provider.providerKey}/${item.modelId}`, label: `${provider.name} · ${item.displayName}` })));
+  const [mode, setMode] = useState<PlaygroundMode>('chat');
+  const [note, setNote] = useState<{ text: string; kind: 'success' | 'error' } | null>(null);
+  const models = providers.flatMap((provider) => provider.models
+    .filter((item) => item.enabled)
+    .map((item) => {
+      const issue = modelIssue(item);
+      return {
+        id: `${provider.providerKey}/${item.modelId}`,
+        label: `${provider.name} · ${item.displayName || item.modelId}${issue ? ` (${issue.label})` : ''}`,
+        blocked: Boolean(issue),
+      };
+    }));
+  const activeMode = playgroundModes.find((item) => item.id === mode) ?? playgroundModes[0];
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!prompt.trim()) return;
+    const text = prompt.trim();
+    if (!text) return;
     setBusy(true);
-    setMessage('');
+    setNote(null);
     try {
-      const task = await api<StudioTask>('/admin/tasks', { method: 'POST', body: JSON.stringify({ prompt: prompt.trim(), model, max_relay_hops: 2 }) });
+      const task = await api<StudioTask>('/admin/tasks', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: activeMode.prefix ? `${activeMode.prefix}${text}` : text, model, max_relay_hops: 2 }),
+      });
       onCreated(task);
       setPrompt('');
-      setMessage('Task queued. You can follow its checkpoints below.');
+      setNote({ text: 'Task queued. You can follow its checkpoints below.', kind: 'success' });
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Task could not be queued.');
+      setNote({ text: loginMessage(error, 'The task could not be queued.'), kind: 'error' });
     } finally { setBusy(false); }
   };
   return <section className="panel playground-panel">
     <div className="panel-heading"><div><span className="section-icon violet"><Sparkles size={17} /></span><h2>Create new task</h2></div><button className="icon-button subtle" title="Tasks use checkpointed relay when a response is cut off"><CircleHelp size={16} /></button></div>
-    <div className="task-tabs"><span className="selected"><MessageIcon /> Chat</span><span><TerminalSquare size={14} /> Code</span><span><Eye size={14} /> Analysis</span></div>
+    <div className="task-tabs" role="tablist" aria-label="Task type">{playgroundModes.map((item) => <button key={item.id} type="button" role="tab" aria-selected={mode === item.id} className={mode === item.id ? 'selected' : ''} onClick={() => setMode(item.id)}><item.icon size={14} /> {item.label}</button>)}</div>
     <form onSubmit={submit}>
-      <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="Write a prompt or task for your AI provider…" rows={4} maxLength={100_000} />
+      <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={activeMode.hint} rows={4} maxLength={100_000} />
       <div className="playground-controls"><label className="select-control"><Cpu size={14} /><select value={model} onChange={(event) => setModel(event.target.value)}><option value="auto">Auto-select model</option>{models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select><ChevronDown size={13} /></label><span className="relay-chip"><GitBranch size={13} /> Relay enabled</span></div>
       <button className="button run-button" type="submit" disabled={busy || !prompt.trim()}>{busy ? <LoaderCircle size={17} className="spin" /> : <Send size={16} />} Run task <ArrowRight size={15} /></button>
-      {message && <div className={`form-note ${message.includes('could not') ? 'error' : ''}`}>{message}</div>}
+      {note && <div className={`form-note ${note.kind === 'error' ? 'error' : ''}`}>{note.text}</div>}
     </form>
   </section>;
 }
@@ -189,6 +253,8 @@ type StudioChatMessage = {
   provider?: string;
   model?: string;
   finishReason?: string;
+  fallbackCount?: number;
+  attempted?: AdminChatCompletion['attempted_routes'];
 };
 
 const chatSuggestions = [
@@ -210,19 +276,21 @@ function ChatPage({ providers, onManageProviders }: { providers: Provider[]; onM
   const transcriptRef = useRef<HTMLDivElement>(null);
   const requestInFlight = useRef(false);
   const modelGroups = useMemo(() => providers
-    .filter((provider) => provider.enabled && provider.freeTier
-      && ['healthy', 'cooldown'].includes(provider.health)
-      && !isCoolingDown(provider.cooldownUntil))
+    .filter((provider) => provider.enabled && (provider.freeTier || provider.adapter === 'gemini')
+      && provider.health !== 'invalid')
     .map((provider) => ({
       id: provider.id,
       name: provider.name,
-      models: provider.models.filter((item) => item.enabled && !isCoolingDown(item.cooldownUntil)).map((item) => ({
+      models: provider.models.filter((item) => item.enabled && !modelIssue(item)).map((item) => ({
         id: `${provider.providerKey}/${item.modelId}`,
         name: item.displayName || item.modelId,
       })),
     }))
     .filter((provider) => provider.models.length > 0), [providers]);
   const hasModels = modelGroups.length > 0;
+  const blockedModels = useMemo(() => providers.flatMap((provider) => provider.models
+    .filter((model) => model.enabled && modelIssue(model))
+    .map((model) => ({ id: model.id, name: model.displayName || model.modelId, provider: provider.name, issue: modelIssue(model)!.label }))), [providers]);
 
   useEffect(() => {
     const transcript = transcriptRef.current;
@@ -237,6 +305,8 @@ function ChatPage({ providers, onManageProviders }: { providers: Provider[]; onM
     });
     const choice = response.choices[0];
     if (!choice?.message?.content?.trim()) throw new Error('The selected model returned an empty response.');
+    const attempted = response.attempted_routes ?? [];
+    const failedRoutes = attempted.filter((route) => route.status === 'failed').length;
     return {
       id: `assistant-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       role: 'assistant',
@@ -244,6 +314,8 @@ function ChatPage({ providers, onManageProviders }: { providers: Provider[]; onM
       provider: response.provider,
       model: response.model,
       finishReason: choice.finish_reason,
+      fallbackCount: response.fallback_count ?? failedRoutes,
+      attempted,
     };
   };
 
@@ -309,7 +381,7 @@ function ChatPage({ providers, onManageProviders }: { providers: Provider[]; onM
       <div className="chat-toolbar-actions"><span><ShieldCheck size={14} />Private admin session</span><button className="button outline small-button" type="button" onClick={startNewChat} disabled={busy}><Plus size={14} />New chat</button></div>
     </div>
 
-    {!hasModels && <div className="chat-provider-alert"><div><strong>No healthy free-tier model is ready yet.</strong><span>Add OpenRouter or another provider, then test its connection to enable it here.</span></div><button className="button primary small-button" type="button" onClick={onManageProviders}><Plus size={14} />Configure a model</button></div>}
+    {!hasModels && <div className="chat-provider-alert"><div><strong>{blockedModels.length ? 'Every model is currently unavailable.' : 'No healthy free-tier model is ready yet.'}</strong><span>{blockedModels.length ? `${blockedModels.slice(0, 3).map((model) => `${model.name}: ${model.issue}`).join(' · ')}${blockedModels.length > 3 ? ` · +${blockedModels.length - 3} more` : ''}` : 'Add OpenRouter or another provider, then test its connection to enable it here.'}</span></div><button className="button primary small-button" type="button" onClick={onManageProviders}><Plus size={14} />{blockedModels.length ? 'Fix providers' : 'Configure a model'}</button></div>}
 
     <div className="chat-transcript" ref={transcriptRef} role="log" aria-live="polite" aria-label="Chat messages">
       {!messages.length && hasModels && <div className="chat-empty-state">
@@ -321,9 +393,10 @@ function ChatPage({ providers, onManageProviders }: { providers: Provider[]; onM
       {messages.map((message) => <article className={`chat-message ${message.role}`} key={message.id}>
         <div className={`chat-avatar ${message.role}`}>{message.role === 'assistant' ? <Sparkles size={15} /> : <span>You</span>}</div>
         <div className="chat-message-body">
-          <div className="chat-message-heading"><strong>{message.role === 'assistant' ? 'Assistant' : 'You'}</strong>{message.role === 'assistant' && message.provider && <span>{message.provider} · {message.model}</span>}</div>
+          <div className="chat-message-heading"><strong>{message.role === 'assistant' ? 'Assistant' : 'You'}</strong>{message.role === 'assistant' && message.provider && <span><Network size={11} /> {message.provider} · {message.model}{message.fallbackCount ? ` · ${message.fallbackCount} fallback${message.fallbackCount === 1 ? '' : 's'}` : ''}</span>}</div>
           <div className="chat-message-content">{message.content}</div>
           {message.role === 'assistant' && message.finishReason === 'length' && <div className="chat-truncated-note">This reply reached the model's output limit.</div>}
+          {message.role === 'assistant' && Boolean(message.attempted?.length) && message.attempted!.some((route) => route.status === 'failed') && <details className="route-trace"><summary><GitBranch size={12} /> Routing trace · {message.attempted!.length} attempt{message.attempted!.length === 1 ? '' : 's'}</summary><ul>{message.attempted!.map((route, index) => <li key={`${route.providerKey}-${route.modelId}-${index}`} className={route.status}>{route.status === 'failed' ? <X size={11} /> : <Check size={11} />}<span>{route.providerName || route.providerKey} · {route.modelId}</span><small>{route.reason ? prettyStatus(route.reason) : 'Answered'} · {route.latencyMs}ms</small></li>)}</ul></details>}
         </div>
       </article>)}
       {busy && <article className="chat-message assistant"><div className="chat-avatar assistant"><Sparkles size={15} /></div><div className="chat-message-body"><div className="chat-message-heading"><strong>Assistant</strong><span>{model === 'auto' ? 'Auto routing' : 'Selected model'}</span></div><div className="chat-thinking"><LoaderCircle size={15} className="spin" />Thinking…</div></div></article>}
@@ -395,34 +468,133 @@ function PageHeader({ eyebrow, title, description, action }: { eyebrow: string; 
   return <div className="page-header"><div><span className="eyebrow">{eyebrow}</span><h1>{title}</h1><p>{description}</p></div>{action}</div>;
 }
 
+type AutoTestResult = { success: boolean; message?: string; latencyMs?: number };
+
 function ProviderPage({ providers, refresh, notify }: { providers: Provider[]; refresh: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void }) {
   const [showForm, setShowForm] = useState(false);
   const [rotateTarget, setRotateTarget] = useState<Provider | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
   const filtered = providers.filter((provider) => `${provider.name} ${provider.providerKey}`.toLowerCase().includes(query.toLowerCase()));
-  const toggle = async (provider: Provider) => {
-    setBusy(provider.id);
-    try { await api(`/admin/providers/${provider.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !provider.enabled }) }); await refresh(); notify(`${provider.name} ${provider.enabled ? 'paused' : 'enabled'}.`); }
-    catch (error) { notify(error instanceof Error ? error.message : 'Provider update failed.', 'error'); }
+
+  const eligibleModels = providers
+    .filter((provider) => provider.enabled && provider.freeTier)
+    .flatMap((provider) => provider.models.filter((model) => model.enabled).map((model) => ({ provider, model })));
+  const readyModels = eligibleModels.filter(({ model }) => !modelIssue(model));
+  const exhausted = eligibleModels.length > 0 && readyModels.length === 0;
+
+  const run = async (key: string, action: () => Promise<void>) => {
+    setBusy(key);
+    try { await action(); }
     finally { setBusy(null); }
   };
-  const test = async (provider: Provider) => {
-    setBusy(provider.id);
-    try { const result = await api<{ success: boolean; message?: string; latencyMs: number }>(`/admin/providers/${provider.id}/test`, { method: 'POST' }); await refresh(); notify(result.success ? `Connection healthy · ${result.latencyMs} ms` : result.message ?? 'Provider test failed.', result.success ? 'success' : 'error'); }
-    catch (error) { notify(error instanceof Error ? error.message : 'Provider test failed.', 'error'); }
-    finally { setBusy(null); }
+
+  const toggle = (provider: Provider) => run(provider.id, async () => {
+    try {
+      await api(`/admin/providers/${provider.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !provider.enabled }) });
+      await refresh();
+      notify(`${provider.name} ${provider.enabled ? 'paused' : 'enabled'}.`);
+    } catch (error) { notify(loginMessage(error, 'The provider could not be updated.'), 'error'); }
+  });
+
+  const test = (provider: Provider) => run(provider.id, async () => {
+    try {
+      const result = await api<{ success: boolean; message?: string; latencyMs?: number }>(`/admin/providers/${provider.id}/test`, { method: 'POST' });
+      await refresh();
+      notify(result.success ? `Connection healthy · ${result.latencyMs ?? 0} ms` : result.message ?? 'Provider test failed.', result.success ? 'success' : 'error');
+    } catch (error) { notify(loginMessage(error, 'Provider test failed.'), 'error'); }
+  });
+
+  const toggleModel = async (model: ProviderModel) => {
+    try {
+      await api(`/admin/models/${model.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !model.enabled }) });
+      await refresh();
+    } catch (error) { notify(loginMessage(error, 'The model could not be updated.'), 'error'); }
   };
-  const toggleModel = async (modelId: string, enabled: boolean) => {
-    try { await api(`/admin/models/${modelId}`, { method: 'PATCH', body: JSON.stringify({ enabled: !enabled }) }); await refresh(); }
-    catch (error) { notify(error instanceof Error ? error.message : 'Model update failed.', 'error'); }
+
+  const resetModel = (model: ProviderModel) => run(model.id, async () => {
+    try {
+      await api(`/admin/models/${model.id}`, { method: 'PATCH', body: JSON.stringify({ resetHealth: true }) });
+      await refresh();
+      notify(`${model.displayName || model.modelId} reset and ready to route again.`);
+    } catch (error) { notify(loginMessage(error, 'The model health could not be reset.'), 'error'); }
+  });
+
+  const removeModel = (provider: Provider, model: ProviderModel) => run(model.id, async () => {
+    try {
+      await api(`/admin/models/${model.id}`, { method: 'DELETE' });
+      await refresh();
+      notify(`${model.displayName || model.modelId} removed from ${provider.name}.`);
+    } catch (error) { notify(loginMessage(error, 'The model could not be removed.'), 'error'); }
+  });
+
+  const addModel = (provider: Provider) => {
+    const modelId = (modelDrafts[provider.id] ?? '').trim();
+    if (!modelId) return;
+    return run(`add-${provider.id}`, async () => {
+      try {
+        await api(`/admin/providers/${provider.id}/models`, { method: 'POST', body: JSON.stringify({ modelId, priority: (provider.models.length + 1) * 10 }) });
+        setModelDrafts((current) => ({ ...current, [provider.id]: '' }));
+        await refresh();
+        notify(`${modelId} added to ${provider.name} and ready to route.`);
+      } catch (error) { notify(loginMessage(error, 'The model could not be added.'), 'error'); }
+    });
   };
+
+  const removeProvider = (provider: Provider) => run(`delete-${provider.id}`, async () => {
+    try {
+      await api(`/admin/providers/${provider.id}`, { method: 'DELETE' });
+      await refresh();
+      notify(`${provider.name} and its models were removed.`);
+    } catch (error) { notify(loginMessage(error, 'The provider could not be removed.'), 'error'); }
+  });
+
   return <>
     <PageHeader eyebrow="ROUTING INFRASTRUCTURE" title="Provider pool" description="Connect free-tier AI APIs and manage model health, priorities and failover." action={<button className="button primary" onClick={() => setShowForm(true)}><Plus size={16} /> Add provider</button>} />
+    {exhausted && <div className="exhaustion-banner" role="status">
+      <div><strong>All models are used up right now.</strong>
+        <span>{readyModels.length === 0 ? `${eligibleModels.length} model${eligibleModels.length === 1 ? '' : 's'} are out of tokens, rate limited or temporarily failing — an alert email has been queued for the admin.` : ''} Add a model, reset a cooldown, or rotate a key to restore routing.</span>
+        <ul className="exhaustion-list">{eligibleModels.slice(0, 4).map(({ provider, model }) => <li key={model.id}><b>{provider.name}</b> · {model.displayName || model.modelId} — {modelIssue(model)?.label ?? 'Unavailable'}</li>)}</ul>
+      </div>
+      <button className="button outline small-button" onClick={() => void refresh()}><RefreshCw size={14} /> Re-check</button>
+    </div>}
     <div className="provider-toolbar"><div className="search-box"><Search size={16} /><input placeholder="Search providers or models" value={query} onChange={(event) => setQuery(event.target.value)} /></div><div className="toolbar-note"><ShieldCheck size={15} /> Credentials are encrypted at rest</div></div>
-    {!filtered.length ? <div className="panel empty-page"><div className="empty-icon large"><Network size={24} /></div><h3>{providers.length ? 'No matching providers' : 'Your provider pool is empty'}</h3><p>Add an authorized provider key to make it available for automatic routing and failover.</p><button className="button primary" onClick={() => setShowForm(true)}><Plus size={16} /> Add a provider</button></div> : <div className="provider-grid">{filtered.map((provider, index) => <section className="panel provider-card" key={provider.id}><div className="provider-card-top"><div className={`provider-symbol large provider-${index % 5}`}>{provider.name.slice(0, 1)}</div><div className="provider-card-title"><strong>{provider.name}</strong><small>{provider.providerKey} · {provider.adapter}</small></div><button className="icon-button" onClick={() => void toggle(provider)} disabled={busy === provider.id} title={provider.enabled ? 'Pause provider' : 'Enable provider'}>{busy === provider.id ? <LoaderCircle className="spin" size={16} /> : <MoreHorizontal size={18} />}</button></div><div className="provider-card-meta"><StatusPill status={provider.health} /><span className={`tier-label ${provider.freeTier ? 'free' : 'paid'}`}>{provider.freeTier ? 'Free-tier route' : 'Paid route disabled'}</span></div>{provider.lastError && <div className="provider-error"><TriangleAlert size={14} />{provider.lastError}</div>}<div className="model-heading"><span>Models <b>{provider.models.length}</b></span><span>Priority</span></div><div className="model-list">{provider.models.map((model) => <div className="model-row" key={model.id}><button className={`toggle ${model.enabled ? 'on' : ''}`} onClick={() => void toggleModel(model.id, model.enabled)} aria-label={`Toggle ${model.modelId}`}><i /></button><span className="model-name"><strong>{model.displayName}</strong><small>{model.modelId}</small></span><span className="model-latency">{model.lastLatencyMs ? `${model.lastLatencyMs}ms` : '—'}</span><span className="priority-badge">{model.priority}</span></div>)}</div><div className="provider-card-footer"><span><LockKeyhole size={13} /> Key encrypted</span><button className="button outline small-button" onClick={() => setRotateTarget(provider)}><KeyRound size={13} /> Rotate key</button><button className="button outline small-button" onClick={() => void test(provider)} disabled={busy === provider.id}>{busy === provider.id ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Test connection</button><button className={`provider-toggle ${provider.enabled ? 'enabled' : ''}`} onClick={() => void toggle(provider)} aria-label={provider.enabled ? 'Disable provider' : 'Enable provider'}><i /></button></div></section>)}</div>}
-    {showForm && <AddProviderModal onClose={() => setShowForm(false)} onCreated={async () => { setShowForm(false); await refresh(); notify('Provider added. Test its connection before use.'); }} notify={notify} />}
-    {rotateTarget && <RotateProviderKeyModal provider={rotateTarget} onClose={() => setRotateTarget(null)} onRotated={async () => { setRotateTarget(null); await refresh(); notify('Provider key rotated. Test the connection before routing.'); }} notify={notify} />}
+    {!filtered.length ? <div className="panel empty-page"><div className="empty-icon large"><Network size={24} /></div><h3>{providers.length ? 'No matching providers' : 'Your provider pool is empty'}</h3><p>Add an authorized provider key to make it available for automatic routing and failover.</p><button className="button primary" onClick={() => setShowForm(true)}><Plus size={16} /> Add a provider</button></div> : <div className="provider-grid">{filtered.map((provider, index) => {
+      const enabledModels = provider.models.filter((model) => model.enabled);
+      const readyCount = enabledModels.filter((model) => !modelIssue(model)).length;
+      return <section className="panel provider-card" key={provider.id}>
+        <div className="provider-card-top">
+          <div className={`provider-symbol large provider-${index % 5}`}>{provider.name.slice(0, 1)}</div>
+          <div className="provider-card-title"><strong>{provider.name}</strong><small>{provider.providerKey} · {provider.adapter}</small></div>
+          <div className="provider-card-tools">
+            <span className="model-ready-count" title="Models ready to route">{readyCount}/{enabledModels.length} ready</span>
+            <button className="icon-button" onClick={() => void toggle(provider)} disabled={busy === provider.id} title={provider.enabled ? 'Pause provider' : 'Enable provider'}>{busy === provider.id ? <LoaderCircle className="spin" size={16} /> : <MoreHorizontal size={18} />}</button>
+            <button className="icon-button danger" onClick={() => void removeProvider(provider)} disabled={busy === `delete-${provider.id}`} title="Delete provider">{busy === `delete-${provider.id}` ? <LoaderCircle className="spin" size={15} /> : <Trash2 size={15} />}</button>
+          </div>
+        </div>
+        <div className="provider-card-meta"><StatusPill status={provider.health} /><span className={`tier-label ${provider.freeTier ? 'free' : 'paid'}`}>{provider.freeTier ? 'Free-tier route' : 'Paid route disabled'}</span>{provider.lastTestedAt && <span className="subtle-text">Tested {formatTime(provider.lastTestedAt)}</span>}</div>
+        {provider.lastError && <div className="provider-error"><TriangleAlert size={14} />{provider.lastError}</div>}
+        <div className="model-heading"><span>Models <b>{provider.models.length}</b></span><span>Health</span></div>
+        <div className="model-list">{provider.models.map((model) => <div className={`model-row ${modelIssue(model) ? 'has-issue' : ''}`} key={model.id}>
+          <button className={`toggle ${model.enabled ? 'on' : ''}`} onClick={() => void toggleModel(model)} aria-label={`Toggle ${model.modelId}`}><i /></button>
+          <span className="model-name"><strong>{model.displayName || model.modelId}</strong><small>{model.modelId}{model.lastLatencyMs ? ` · ${model.lastLatencyMs}ms` : ''}</small></span>
+          <ModelIssueBadge model={model} />
+          <span className="model-row-actions">
+            {modelIssue(model) && <button className="icon-button" title="Reset this model's health and cooldown" onClick={() => void resetModel(model)} disabled={busy === model.id}>{busy === model.id ? <LoaderCircle size={13} className="spin" /> : <RotateCcw size={13} />}</button>}
+            <button className="icon-button danger" title="Remove this model" onClick={() => void removeModel(provider, model)} disabled={busy === model.id}><Trash2 size={13} /></button>
+            <span className="priority-badge" title="Routing priority">{model.priority}</span>
+          </span>
+        </div>)}{!provider.models.length && <p className="muted-paragraph">No models yet. Add one below to start routing.</p>}</div>
+        <div className="model-add-row">
+          <input className="form-input" value={modelDrafts[provider.id] ?? ''} onChange={(event) => setModelDrafts((current) => ({ ...current, [provider.id]: event.target.value }))} placeholder="Add a model ID, e.g. gemini-2.5-flash" onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void addModel(provider); } }} />
+          <button className="button outline small-button" onClick={() => void addModel(provider)} disabled={busy === `add-${provider.id}` || !(modelDrafts[provider.id] ?? '').trim()}>{busy === `add-${provider.id}` ? <LoaderCircle size={13} className="spin" /> : <Plus size={13} />} Add model</button>
+        </div>
+        <div className="provider-card-footer"><span><LockKeyhole size={13} /> Key encrypted</span><button className="button outline small-button" onClick={() => setRotateTarget(provider)}><KeyRound size={13} /> Rotate key</button><button className="button outline small-button" onClick={() => void test(provider)} disabled={busy === provider.id}>{busy === provider.id ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Test connection</button><button className={`provider-toggle ${provider.enabled ? 'enabled' : ''}`} onClick={() => void toggle(provider)} aria-label={provider.enabled ? 'Disable provider' : 'Enable provider'}><i /></button></div>
+      </section>;
+    })}</div>}
+    {showForm && <AddProviderModal onClose={() => setShowForm(false)} onCreated={async () => { setShowForm(false); await refresh(); }} notify={notify} />}
+    {rotateTarget && <RotateProviderKeyModal provider={rotateTarget} onClose={() => setRotateTarget(null)} onRotated={async () => { setRotateTarget(null); await refresh(); }} notify={notify} />}
   </>;
 }
 
@@ -434,10 +606,17 @@ function RotateProviderKeyModal({ provider, onClose, onRotated, notify }: { prov
     event.preventDefault();
     setBusy(true);
     try {
-      await api(`/admin/providers/${provider.id}/credential`, { method: 'PATCH', body: JSON.stringify({ apiKey }) });
+      const result = await api<{ autoTest?: AutoTestResult | null }>(`/admin/providers/${provider.id}/credential`, { method: 'PATCH', body: JSON.stringify({ apiKey }) });
       await onRotated();
+      if (result.autoTest) {
+        notify(result.autoTest.success
+          ? `New key verified · ${result.autoTest.latencyMs ?? 0} ms`
+          : result.autoTest.message ?? 'Key saved, but the live test call failed.', result.autoTest.success ? 'success' : 'error');
+      } else {
+        notify('New key saved.');
+      }
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Provider key could not be rotated.', 'error');
+      notify(loginMessage(error, 'The provider key could not be rotated.'), 'error');
     } finally {
       setBusy(false);
     }
@@ -445,7 +624,7 @@ function RotateProviderKeyModal({ provider, onClose, onRotated, notify }: { prov
   return <Modal title={`Rotate ${provider.name} key`} subtitle="The previous credential is replaced. The new key is encrypted and never returned." onClose={onClose}>
     <form className="modal-form" onSubmit={submit}>
       <label className="field-label">New provider API key<div className="secret-input"><input className="form-input" type={showKey ? 'text' : 'password'} value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password" placeholder="Paste the replacement key" required /><button type="button" className="icon-button" onClick={() => setShowKey((value) => !value)}>{showKey ? <EyeOff size={16} /> : <Eye size={16} />}</button></div></label>
-      <div className="key-reveal-warning"><TriangleAlert size={17} /><span>Routing for this provider will pause until the replacement key is tested.</span></div>
+      <div className="key-reveal-warning"><TriangleAlert size={17} /><span>The new key is tested immediately. If the test fails, the provider stays out of rotation until it passes.</span></div>
       <div className="modal-actions"><button type="button" className="button outline" onClick={onClose}>Cancel</button><button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={15} />} Replace key</button></div>
     </form>
   </Modal>;
@@ -480,12 +659,20 @@ function AddProviderModal({ onClose, onCreated, notify }: { onClose: () => void;
     setBusy(true);
     try {
       const modelList = models.split(/[\n,]+/u).map((entry) => entry.trim()).filter(Boolean).map((modelId, index) => ({ modelId, displayName: modelId, priority: (index + 1) * 10 }));
-      await api('/admin/providers', { method: 'POST', body: JSON.stringify({ providerKey, name, adapter, baseUrl, apiKey, freeTier, models: modelList }) });
+      const result = await api<{ autoTest?: AutoTestResult | null }>('/admin/providers', { method: 'POST', body: JSON.stringify({ providerKey, name, adapter, baseUrl, apiKey, freeTier, models: modelList }) });
       await onCreated();
-    } catch (error) { notify(error instanceof Error ? error.message : 'Could not add provider.', 'error'); }
+      if (result.autoTest) {
+        notify(result.autoTest.success
+          ? `${name} added and verified · ${result.autoTest.latencyMs ?? 0} ms`
+          : `${name} added, but its first test failed: ${result.autoTest.message ?? 'no response'}. It stays out of rotation until a test passes.`,
+        result.autoTest.success ? 'success' : 'error');
+      } else {
+        notify(`${name} added to the provider pool.`);
+      }
+    } catch (error) { notify(loginMessage(error, 'Could not add the provider.'), 'error'); }
     finally { setBusy(false); }
   };
-  return <Modal title="Connect a provider" subtitle="The key is encrypted before it is stored and never shown again." onClose={onClose}>
+  return <Modal title="Connect a provider" subtitle="The key is encrypted before storage and never shown again. It is tested immediately — routing starts only if the test passes." onClose={onClose}>
     <form className="modal-form" onSubmit={submit}>
       <label className="field-label">Provider preset<select className="form-select" value={Object.keys(presets).find((key) => presets[key].key === providerKey && presets[key].name === name) ?? 'custom'} onChange={(event) => choosePreset(event.target.value)}>{Object.entries(presets).map(([key, preset]) => <option key={key} value={key}>{preset.name}</option>)}</select></label>
       <div className="form-grid two"><label className="field-label">Display name<input className="form-input" value={name} onChange={(event) => setName(event.target.value)} required /></label><label className="field-label">Provider slug<input className="form-input" value={providerKey} onChange={(event) => setProviderKey(event.target.value.toLowerCase().replace(/[^a-z0-9_-]/gu, '-'))} required /></label></div>
@@ -521,40 +708,129 @@ function TasksPage({ tasks, refresh, onSelect, notify }: { tasks: StudioTask[]; 
 function ApiAccessPage({ clients, refresh, notify, endpoint }: { clients: ApiClient[]; refresh: () => Promise<void>; notify: (message: string, kind?: 'success' | 'error') => void; endpoint: string }) {
   const [name, setName] = useState('Fire Counsel');
   const [busy, setBusy] = useState(false);
+  const [unlimited, setUnlimited] = useState(true);
   const [requestsPerMinute, setRequestsPerMinute] = useState(30);
   const [dailyTokenLimit, setDailyTokenLimit] = useState(100_000);
   const [monthlyTokenLimit, setMonthlyTokenLimit] = useState(3_000_000);
   const [newKey, setNewKey] = useState('');
   const [revealed, setRevealed] = useState(false);
   const create = async (event: React.FormEvent) => {
-    event.preventDefault(); setBusy(true);
-    try { const result = await api<{ key: string }>('/admin/clients', { method: 'POST', body: JSON.stringify({ name, requestsPerMinute, dailyTokenLimit, monthlyTokenLimit }) }); setNewKey(result.key); setRevealed(true); setName(''); await refresh(); }
-    catch (error) { notify(error instanceof Error ? error.message : 'API key creation failed.', 'error'); }
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const result = await api<{ key: string; client: ApiClient }>('/admin/clients', {
+        method: 'POST',
+        body: JSON.stringify(unlimited
+          ? { name, unlimited: true }
+          : { name, unlimited: false, requestsPerMinute, dailyTokenLimit, monthlyTokenLimit }),
+      });
+      setNewKey(result.key);
+      setRevealed(true);
+      setName('');
+      await refresh();
+      notify(`${result.client.name} connected${result.client.unlimited ? ' with unlimited calls' : ''}.`);
+    } catch (error) { notify(loginMessage(error, 'The API key could not be created.'), 'error'); }
     finally { setBusy(false); }
   };
   const toggle = async (client: ApiClient) => {
-    try { await api(`/admin/clients/${client.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !client.enabled }) }); await refresh(); notify(`API key ${client.enabled ? 'revoked' : 'activated'}.`); }
-    catch (error) { notify(error instanceof Error ? error.message : 'API key update failed.', 'error'); }
+    try {
+      await api(`/admin/clients/${client.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !client.enabled }) });
+      await refresh();
+      notify(`API key ${client.enabled ? 'revoked' : 'activated'}.`);
+    } catch (error) { notify(loginMessage(error, 'The API key could not be updated.'), 'error'); }
+  };
+  const toggleUnlimited = async (client: ApiClient) => {
+    try {
+      await api(`/admin/clients/${client.id}`, { method: 'PATCH', body: JSON.stringify({ unlimited: !client.unlimited }) });
+      await refresh();
+      notify(client.unlimited ? `${client.name} now uses custom limits.` : `${client.name} now has unlimited calls.`);
+    } catch (error) { notify(loginMessage(error, 'The client limits could not be updated.'), 'error'); }
   };
   return <>
     <PageHeader eyebrow="APPLICATION CONNECTIONS" title="API access" description="Create and revoke Victorious client keys. Upstream provider credentials are never shared with applications." />
-    <div className="api-page-grid"><section className="panel api-key-create"><div className="panel-heading"><div><span className="section-icon blue"><KeyRound size={17} /></span><h2>Create a client key</h2></div></div><p className="panel-description">Keys are hashed before storage and only shown once after creation. Keep the secret on your server.</p><form className="modal-form" onSubmit={create}><label className="field-label">Application name<input className="form-input" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Fire Counsel" required /></label><div className="form-grid two"><label className="field-label">Requests per minute<input className="form-input" type="number" min={1} max={600} value={requestsPerMinute} onChange={(event) => setRequestsPerMinute(Number(event.target.value))} /></label><label className="field-label">Daily token cap<input className="form-input" type="number" min={1000} max={10000000} step={1000} value={dailyTokenLimit} onChange={(event) => setDailyTokenLimit(Number(event.target.value))} /></label><label className="field-label">Monthly token cap<input className="form-input" type="number" min={1000} max={100000000} step={10000} value={monthlyTokenLimit} onChange={(event) => setMonthlyTokenLimit(Number(event.target.value))} /></label></div><button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />} Generate API key</button></form><div className="key-security-note"><ShieldCheck size={16} /><span><strong>Client keys are separate from provider keys</strong><small>Revoke any key instantly without touching your upstream provider connections.</small></span></div></section><section className="panel connection-snippet"><div className="panel-heading"><div><span className="section-icon violet"><TerminalSquare size={17} /></span><h2>Fire Counsel connection</h2></div><span className="safe-label">Server-side only</span></div><p className="panel-description">Set these environment variables in your application backend. Never put the key in browser code.</p><pre className="code-block"><code><span className="code-purple">AI_BASE_URL</span>=<span className="code-green">"{endpoint.replace('/chat/completions', '')}"</span>{'\n'}<span className="code-purple">AI_API_KEY</span>=<span className="code-green">"$VICTORIOUS_API_KEY"</span>{'\n'}<span className="code-purple">AI_DEFAULT_MODEL</span>=<span className="code-green">"auto"</span></code></pre><button className="button outline small-button" onClick={() => navigator.clipboard.writeText(`AI_BASE_URL="${endpoint.replace('/chat/completions', '')}"\nAI_API_KEY="$VICTORIOUS_API_KEY"\nAI_DEFAULT_MODEL="auto"`)}><Copy size={14} /> Copy snippet</button></section></div>
-    <section className="panel clients-panel"><div className="panel-heading"><div><span className="section-icon cyan"><FileKey2 size={17} /></span><h2>Client keys</h2></div><span className="subtle-text">{clients.length} total</span></div>{clients.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>Application</th><th>Permissions</th><th>Rate limit</th><th>Daily token cap</th><th>Monthly token cap</th><th>Last used</th><th>Status</th><th /></tr></thead><tbody>{clients.map((client) => <tr key={client.id}><td><strong>{client.name}</strong><small className="block-muted">Created {formatTime(client.createdAt)}</small></td><td><span className="permission-chip">chat</span><span className="permission-chip">tasks</span><span className="permission-chip">models</span></td><td>{client.requestsPerMinute} req/min</td><td>{formatNumber(client.dailyTokenLimit)}</td><td>{formatNumber(client.monthlyTokenLimit)}</td><td>{formatTime(client.lastUsedAt)}</td><td><StatusPill status={client.enabled ? 'active' : 'disabled'} /></td><td><button className="button outline small-button" onClick={() => void toggle(client)}>{client.enabled ? <Trash2 size={13} /> : <Check size={13} />}{client.enabled ? 'Revoke' : 'Enable'}</button></td></tr>)}</tbody></table></div> : <div className="empty-state compact-empty"><strong>No client keys yet</strong><span>Create a key for Fire Counsel or another trusted backend.</span></div>}</section>
+    <div className="api-page-grid">
+      <section className="panel api-key-create">
+        <div className="panel-heading"><div><span className="section-icon blue"><KeyRound size={17} /></span><h2>Create a client key</h2></div><span className="unlimited-badge"><Zap size={10} /> Unlimited by default</span></div>
+        <p className="panel-description">Keys are hashed before storage and only shown once after creation. Keep the secret on your server.</p>
+        <form className="modal-form" onSubmit={create}>
+          <label className="field-label">Application name<input className="form-input" value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Fire Counsel" required /></label>
+          <label className="checkbox-row"><input type="checkbox" checked={unlimited} onChange={(event) => setUnlimited(event.target.checked)} /><span><strong>Unlimited calls &amp; tokens</strong><small>Personal router mode: no rate limit and no daily/monthly token cap. Fire Counsel projects are always unlimited.</small></span></label>
+          {!unlimited && <div className="form-grid two">
+            <label className="field-label">Requests per minute<input className="form-input" type="number" min={1} max={100_000} value={requestsPerMinute} onChange={(event) => setRequestsPerMinute(Number(event.target.value))} /></label>
+            <label className="field-label">Daily token cap<input className="form-input" type="number" min={1000} max={10000000} step={1000} value={dailyTokenLimit} onChange={(event) => setDailyTokenLimit(Number(event.target.value))} /></label>
+            <label className="field-label">Monthly token cap<input className="form-input" type="number" min={1000} max={100000000} step={10000} value={monthlyTokenLimit} onChange={(event) => setMonthlyTokenLimit(Number(event.target.value))} /></label>
+          </div>}
+          <button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />} Generate API key</button>
+        </form>
+        <div className="key-security-note"><ShieldCheck size={16} /><span><strong>Client keys are separate from provider keys</strong><small>Revoke any key instantly without touching your upstream provider connections.</small></span></div>
+      </section>
+      <section className="panel connection-snippet">
+        <div className="panel-heading"><div><span className="section-icon violet"><TerminalSquare size={17} /></span><h2>Fire Counsel connection</h2></div><span className="safe-label">Server-side only</span></div>
+        <p className="panel-description">Set these environment variables in your application backend. Never put the key in browser code.</p>
+        <pre className="code-block"><code><span className="code-purple">AI_BASE_URL</span>=<span className="code-green">"{endpoint.replace('/chat/completions', '')}"</span>{'\n'}<span className="code-purple">AI_API_KEY</span>=<span className="code-green">"$VICTORIOUS_API_KEY"</span>{'\n'}<span className="code-purple">AI_DEFAULT_MODEL</span>=<span className="code-green">"auto"</span></code></pre>
+        <button className="button outline small-button" onClick={() => { void navigator.clipboard.writeText(`AI_BASE_URL="${endpoint.replace('/chat/completions', '')}"\nAI_API_KEY="$VICTORIOUS_API_KEY"\nAI_DEFAULT_MODEL="auto"`); notify('Environment snippet copied.'); }}><Copy size={14} /> Copy snippet</button>
+      </section>
+    </div>
+    <section className="panel clients-panel">
+      <div className="panel-heading"><div><span className="section-icon cyan"><FileKey2 size={17} /></span><h2>Client keys</h2></div><span className="subtle-text">{clients.length} total</span></div>
+      {clients.length ? <div className="table-scroll"><table className="data-table"><thead><tr><th>Application</th><th>Permissions</th><th>Limits</th><th>Last used</th><th>Status</th><th /></tr></thead><tbody>{clients.map((client) => <tr key={client.id}>
+        <td><strong>{client.name}</strong><small className="block-muted">Created {formatTime(client.createdAt)}</small></td>
+        <td><span className="permission-chip">chat</span><span className="permission-chip">tasks</span><span className="permission-chip">models</span></td>
+        <td>{client.unlimited
+          ? <span className="unlimited-badge"><Zap size={10} /> Unlimited</span>
+          : <small className="block-muted">{client.requestsPerMinute} req/min · {formatNumber(client.dailyTokenLimit)} tokens/day · {formatNumber(client.monthlyTokenLimit)} tokens/month</small>}</td>
+        <td>{formatTime(client.lastUsedAt)}</td>
+        <td><StatusPill status={client.enabled ? 'active' : 'disabled'} /></td>
+        <td className="row-actions">
+          <button className="button outline small-button" onClick={() => void toggleUnlimited(client)}>{client.unlimited ? <Gauge size={13} /> : <Zap size={13} />}{client.unlimited ? 'Set limits' : 'Make unlimited'}</button>
+          <button className="button outline small-button" onClick={() => void toggle(client)}>{client.enabled ? <Trash2 size={13} /> : <Check size={13} />}{client.enabled ? 'Revoke' : 'Enable'}</button>
+        </td>
+      </tr>)}</tbody></table></div> : <div className="empty-state compact-empty"><strong>No client keys yet</strong><span>Create a key for Fire Counsel or another trusted backend.</span></div>}
+    </section>
     {revealed && <Modal title="Copy your new API key" subtitle="This key is shown once. Copy it now and store it in a server-side secret manager." onClose={() => { setRevealed(false); setNewKey(''); }}><div className="key-reveal-warning"><TriangleAlert size={18} /><span>Closing this window permanently hides the key. It cannot be retrieved later.</span></div><div className="revealed-key"><code>{newKey}</code><button className="icon-button" onClick={() => { void navigator.clipboard.writeText(newKey); notify('API key copied.'); }}><Copy size={16} /></button></div><div className="modal-actions"><button className="button primary" onClick={() => { void navigator.clipboard.writeText(newKey); notify('API key copied.'); }}>Copy key</button><button className="button outline" onClick={() => { setRevealed(false); setNewKey(''); }}>Done</button></div></Modal>}
   </>;
 }
 
-function SettingsPage({ configured, endpoint, onLogout }: { configured: Record<string, boolean>; endpoint: string; onLogout: () => void }) {
-  const statuses = [
+function SettingsPage({ configured, endpoint, onLogout, alertEmail, timeoutSeconds, alerts, onTestAlert, onRefreshAlerts }: {
+  configured: Record<string, boolean>;
+  endpoint: string;
+  onLogout: () => void;
+  alertEmail: string;
+  timeoutSeconds: number;
+  alerts: AdminAlertRecord[];
+  onTestAlert: () => Promise<void>;
+  onRefreshAlerts: () => Promise<void>;
+}) {
+  const [testing, setTesting] = useState(false);
+  const statuses: [string, string, boolean][] = [
     ['Neon PostgreSQL', 'Database and durable task storage', configured.database],
     ['Provider key vault', 'AES-256-GCM encryption configured', configured.encryptionKey],
     ['Admin session signing', 'HTTP-only dashboard session configured', configured.sessionSecret],
+    ['Admin password', 'Required to sign in to this console', configured.adminPassword],
     ['Task queue', 'Cloudflare Queue binding', configured.taskQueue],
+    ['Email alerts', 'Resend, Brevo or webhook delivery configured', configured.emailAlerts],
   ];
+  const sendTest = async () => {
+    setTesting(true);
+    try { await onTestAlert(); }
+    finally { setTesting(false); }
+  };
   return <>
     <PageHeader eyebrow="SYSTEM CONFIGURATION" title="Settings" description="Deployment secrets, environment health and client connection details." action={<button className="button outline" onClick={onLogout}><LogOut size={15} /> Sign out</button>} />
-    <section className="panel settings-panel"><div className="panel-heading"><div><span className="section-icon blue"><Settings size={17} /></span><h2>Environment status</h2></div><span className="subtle-text">Values are never displayed</span></div><div className="settings-list">{statuses.map(([name, description, enabled]) => <div className="settings-row" key={String(name)}><span className={`settings-check ${enabled ? 'ok' : 'missing'}`}>{enabled ? <Check size={15} /> : <TriangleAlert size={15} />}</span><span><strong>{name}</strong><small>{description}</small></span><StatusPill status={enabled ? 'healthy' : 'needs_setup'} /></div>)}</div><div className="settings-callout"><ShieldCheck size={18} /><div><strong>Never commit secrets or expose upstream API keys</strong><p>Set all secrets in your hosting provider's secret manager. The dashboard only receives a boolean configuration status.</p></div></div></section>
-    <section className="panel endpoint-settings"><div className="panel-heading"><div><span className="section-icon cyan"><Zap size={17} /></span><h2>Universal endpoint</h2></div></div><div className="endpoint-inline"><code>{endpoint}</code><button className="button outline small-button" onClick={() => void navigator.clipboard.writeText(endpoint)}><Copy size={14} /> Copy</button></div><p className="panel-description">Compatible with OpenAI-style chat completions. Authenticate with a Victorious client key using the <code>Authorization: Bearer</code> header.</p></section>
+    <section className="panel settings-panel"><div className="panel-heading"><div><span className="section-icon blue"><Settings size={17} /></span><h2>Environment status</h2></div><span className="subtle-text">Values are never displayed</span></div><div className="settings-list">{statuses.map(([name, description, enabled]) => <div className="settings-row" key={name}><span className={`settings-check ${enabled ? 'ok' : 'missing'}`}>{enabled ? <Check size={15} /> : <TriangleAlert size={15} />}</span><span><strong>{name}</strong><small>{description}</small></span><StatusPill status={enabled ? 'healthy' : 'needs_setup'} /></div>)}</div><div className="settings-callout"><ShieldCheck size={18} /><div><strong>Never commit secrets or expose upstream API keys</strong><p>Set all secrets in your hosting provider's secret manager. The dashboard only receives a boolean configuration status.</p></div></div></section>
+    <section className="panel settings-panel alert-settings-panel">
+      <div className="panel-heading"><div><span className="section-icon green"><Mail size={17} /></span><h2>Exhaustion alerts</h2></div><span className={`live-badge ${configured.emailAlerts ? '' : 'muted-badge'}`}><i />{configured.emailAlerts ? 'Email configured' : 'Email not configured'}</span></div>
+      <div className="alert-config-grid">
+        <div className="alert-config-row"><span><small>Alert recipient</small><strong>{alertEmail}</strong></span><span><small>Model timeout</small><strong>{timeoutSeconds}s per attempt</strong></span><span><small>Delivery</small><strong>{configured.emailAlerts ? 'Resend → Brevo → Webhook' : 'Needs RESEND_API_KEY / BREVO_API_KEY / ALERT_WEBHOOK_URL'}</strong></span></div>
+        <p className="panel-description">When every eligible model is out of tokens, rate limited or failing, the router emails the recipient above with the per-model breakdown. Repeat alerts are deduplicated for 30 minutes so an outage cannot spam the inbox.</p>
+        <div className="alert-actions">
+          <button className="button primary small-button" onClick={() => void sendTest()} disabled={testing}>{testing ? <LoaderCircle size={14} className="spin" /> : <Send size={14} />} Send test alert</button>
+          <button className="button outline small-button" onClick={() => void onRefreshAlerts()}><RefreshCw size={14} /> Refresh log</button>
+        </div>
+        {alerts.length ? <div className="alert-log-list">{alerts.slice(0, 8).map((alert) => <div className="alert-log-row" key={alert.id}><span><strong>{alert.subject}</strong><small>{alert.channel} · {alert.recipientEmail} · {formatTime(alert.createdAt)}</small>{alert.error && <small className="alert-error">{alert.error}</small>}</span><StatusPill status={alert.status === 'sent' ? 'healthy' : alert.status} /></div>)}</div> : <div className="empty-state compact-empty"><strong>No alerts sent yet</strong><span>Alerts are recorded here whenever the model pool runs dry.</span></div>}
+      </div>
+    </section>
+    <section className="panel endpoint-settings"><div className="panel-heading"><div><span className="section-icon cyan"><Zap size={17} /></span><h2>Universal endpoint</h2></div></div><div className="endpoint-inline"><code>{endpoint}</code><button className="button outline small-button" onClick={() => void navigator.clipboard.writeText(endpoint)}><Copy size={14} /> Copy</button></div><p className="panel-description">Compatible with OpenAI-style chat completions. Authenticate with a Victorious client key using the <code>Authorization: Bearer</code> header. Every response also returns <code>X-Routed-Provider</code>, <code>X-Routed-Model</code> and <code>X-Fallback-Count</code>.</p></section>
   </>;
 }
 
@@ -582,7 +858,8 @@ function App() {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [clients, setClients] = useState<ApiClient[]>([]);
   const [allTasks, setAllTasks] = useState<StudioTask[]>([]);
-  const [settings, setSettings] = useState<Record<string, boolean>>({});
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [alerts, setAlerts] = useState<AdminAlertRecord[]>([]);
   const [endpoint, setEndpoint] = useState('/v1/chat/completions');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [selectedTask, setSelectedTask] = useState<TaskDetails | null>(null);
@@ -610,16 +887,20 @@ function App() {
     setAllTasks(result.tasks);
   }, []);
   const refreshSettings = useCallback(async () => {
-    const result = await api<{ endpoint: string; configured: Record<string, boolean> }>('/admin/settings');
+    const result = await api<SettingsResponse>('/admin/settings');
     setEndpoint(result.endpoint);
-    setSettings(result.configured);
+    setSettings(result);
+  }, []);
+  const refreshAlerts = useCallback(async () => {
+    const result = await api<{ alerts: AdminAlertRecord[] }>('/admin/alerts');
+    setAlerts(result.alerts);
   }, []);
   const refreshAll = useCallback(async () => {
     setLoading(true);
-    try { await Promise.all([refreshSummary(), refreshClients(), refreshSettings(), refreshTasks()]); }
-    catch (error) { if (error instanceof ApiError && error.status === 401) setAuth('signed-out'); else notify(error instanceof Error ? error.message : 'Unable to load dashboard.', 'error'); }
+    try { await Promise.all([refreshSummary(), refreshClients(), refreshSettings(), refreshTasks(), refreshAlerts()]); }
+    catch (error) { if (error instanceof ApiError && error.status === 401) setAuth('signed-out'); else notify(loginMessage(error, 'Unable to load the dashboard.'), 'error'); }
     finally { setLoading(false); }
-  }, [refreshClients, refreshSettings, refreshSummary, refreshTasks, notify]);
+  }, [refreshAlerts, refreshClients, refreshSettings, refreshSummary, refreshTasks, notify]);
 
   useEffect(() => {
     void api<{ authenticated: boolean }>('/admin/me').then((result) => setAuth(result.authenticated ? 'signed-in' : 'signed-out')).catch(() => setAuth('signed-out'));
@@ -649,13 +930,33 @@ function App() {
     catch (error) { notify(error instanceof Error ? error.message : `Could not ${action} task.`, 'error'); }
     finally { setTaskBusy(false); }
   };
+  const testAlert = async () => {
+    try {
+      const result = await api<{ sent: boolean; deduplicated: boolean; channel: string; recipientEmail: string; error?: string }>('/admin/alerts/test', { method: 'POST' });
+      await refreshAlerts();
+      if (result.sent) notify(`Test alert delivered to ${result.recipientEmail} via ${result.channel}.`);
+      else notify(`Alert logged but not emailed: ${result.error ?? 'no email provider configured.'}`, 'error');
+    } catch (error) {
+      notify(loginMessage(error, 'The test alert could not be sent.'), 'error');
+    }
+  };
   const logout = async () => {
     await api('/admin/logout', { method: 'POST' }).catch(() => undefined);
-    setAuth('signed-out'); setSummary(null); setClients([]);
+    setAuth('signed-out'); setSummary(null); setClients([]); setAlerts([]); setSettings(null);
   };
 
   if (auth === 'loading') return <div className="boot-screen"><div className="boot-mark">V</div><LoaderCircle className="spin" size={22} /></div>;
   if (auth === 'signed-out') return <LoginScreen onLogin={() => setAuth('signed-in')} />;
+
+  const activeTaskCount = summary?.metrics.activeTasks
+    ?? tasks.filter((task) => ['QUEUED', 'RUNNING', 'CHECKPOINTED', 'RETRY_WAIT'].includes(task.status)).length;
+  const readyModelCount = providers
+    .filter((provider) => provider.enabled && provider.freeTier)
+    .flatMap((provider) => provider.models.filter((model) => model.enabled))
+    .filter((model) => !modelIssue(model)).length;
+  const eligibleModelCount = providers
+    .filter((provider) => provider.enabled && provider.freeTier)
+    .flatMap((provider) => provider.models.filter((model) => model.enabled)).length;
 
   const pageNames: Record<Page, { title: string; subtitle: string }> = {
     dashboard: { title: 'Your AI command center', subtitle: 'Monitor routing, tasks and provider health in one place.' },
@@ -666,17 +967,26 @@ function App() {
     settings: { title: 'Settings', subtitle: 'Infrastructure status and security configuration.' },
   };
   return <div className="app-shell">
-    <Sidebar page={page} setPage={setPage} mobileOpen={mobileOpen} closeMobile={() => setMobileOpen(false)} onLogout={() => void logout()} />
+    <Sidebar page={page} setPage={setPage} mobileOpen={mobileOpen} closeMobile={() => setMobileOpen(false)} onLogout={() => void logout()} activeTasks={activeTaskCount} systemHealthy={readyModelCount > 0} />
     <main className="main-shell">
-      <header className="topbar"><button className="icon-button menu-button" onClick={() => setMobileOpen(true)} aria-label="Open menu"><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13} /><strong>{pageNames[page].title}</strong></div><div className="topbar-actions"><span className="topbar-plan"><Gift size={16} /><span>Free-tier routing</span></span><button className="icon-button notification-button" title="System notifications"><Bell size={18} /><i /></button><div className="user-profile"><div className="user-avatar">V</div><span><strong>Studio Admin</strong><small>Owner</small></span><ChevronDown size={14} /></div><button className="icon-button refresh-top" title="Refresh" onClick={() => void refreshAll()}>{loading ? <LoaderCircle size={17} className="spin" /> : <RefreshCw size={16} />}</button></div></header>
+      <header className="topbar"><button className="icon-button menu-button" onClick={() => setMobileOpen(true)} aria-label="Open menu"><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13} /><strong>{pageNames[page].title}</strong></div><div className="topbar-actions"><span className="topbar-plan"><Gift size={16} /><span>{eligibleModelCount ? `${readyModelCount}/${eligibleModelCount} models ready` : 'Free-tier routing'}</span></span><button className="icon-button notification-button" title="System notifications"><Bell size={18} /><i /></button><div className="user-profile"><div className="user-avatar">V</div><span><strong>Studio Admin</strong><small>Owner</small></span><ChevronDown size={14} /></div><button className="icon-button refresh-top" title="Refresh" onClick={() => void refreshAll()}>{loading ? <LoaderCircle size={17} className="spin" /> : <RefreshCw size={16} />}</button></div></header>
       <div className="content-scroll"><div className="content-wrap">
-        <div className="welcome-row"><div><span className="eyebrow">{page === 'dashboard' ? 'MONDAY · YOUR STUDIO' : 'VICTORIOUS AI STUDIO'}</span><h1>{pageNames[page].title}</h1><p>{pageNames[page].subtitle}</p></div>{page === 'dashboard' && <div className="live-indicator"><i /> System live <span>·</span> {providers.length} providers</div>}</div>
-        {page === 'dashboard' && <><EndpointBar endpoint={endpoint} /><DashboardPage summary={summary} onManage={() => setPage('providers')} onTaskCreated={async () => { await refreshSummary(); notify('Task queued for execution.'); }} onViewAll={() => setPage('tasks')} onSelectTask={(id) => void openTask(id)} onApi={() => setPage('api')} /></>}
+        <div className="welcome-row"><div><span className="eyebrow">{page === 'dashboard' ? `${new Intl.DateTimeFormat(undefined, { weekday: 'long' }).format(new Date()).toUpperCase()} · YOUR STUDIO` : 'VICTORIOUS AI STUDIO'}</span><h1>{pageNames[page].title}</h1><p>{pageNames[page].subtitle}</p></div>{page === 'dashboard' && <div className="live-indicator"><i /> System live <span>·</span> {providers.length} providers</div>}</div>
+        {page === 'dashboard' && <>{(eligibleModelCount > 0 && readyModelCount === 0) && <div className="exhaustion-banner" role="status"><div><strong>All AI models are out of tokens or unavailable.</strong><span>Every eligible model is rate limited, out of quota or failing. Fire Counsel requests will fail over until a model recovers — add a model, reset a cooldown, or rotate a provider key.</span></div><button className="button outline small-button" onClick={() => setPage('providers')}><Network size={14} /> Open provider pool</button></div>}<EndpointBar endpoint={endpoint} /><DashboardPage summary={summary} onManage={() => setPage('providers')} onTaskCreated={async () => { await refreshSummary(); notify('Task queued for execution.'); }} onViewAll={() => setPage('tasks')} onSelectTask={(id) => void openTask(id)} onApi={() => setPage('api')} /></>}
         {page === 'chat' && <ChatPage providers={providers} onManageProviders={() => setPage('providers')} />}
         {page === 'providers' && <ProviderPage providers={providers} refresh={refreshSummary} notify={notify} />}
         {page === 'tasks' && <TasksPage tasks={allTasks} refresh={async () => { await Promise.all([refreshTasks(), refreshSummary()]); }} onSelect={(id) => void openTask(id)} notify={notify} />}
         {page === 'api' && <ApiAccessPage clients={clients} refresh={refreshClients} notify={notify} endpoint={endpoint} />}
-        {page === 'settings' && <SettingsPage configured={settings} endpoint={endpoint} onLogout={() => void logout()} />}
+        {page === 'settings' && <SettingsPage
+          configured={settings?.configured ?? {}}
+          endpoint={endpoint}
+          onLogout={() => void logout()}
+          alertEmail={settings?.adminAlertEmail ?? 'hillarymmaka@gmail.com'}
+          timeoutSeconds={settings?.modelTimeoutSeconds ?? 30}
+          alerts={alerts}
+          onTestAlert={testAlert}
+          onRefreshAlerts={refreshAlerts}
+        />}
         <footer className="main-footer"><span>Victorious AI Studio <i>v0.1</i></span><span><ShieldCheck size={13} /> Private by design · provider keys stay server-side</span><button className="footer-refresh" onClick={() => void refreshAll()}><RefreshCw size={12} /> Last sync {loading ? 'syncing…' : 'now'}</button></footer>
       </div></div>
     </main>

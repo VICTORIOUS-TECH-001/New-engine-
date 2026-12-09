@@ -1,11 +1,12 @@
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { authenticateClient, requirePermission } from '../auth/api-key.js';
 import type { Database } from '../db/client.js';
 import { createDatabase } from '../db/client.js';
-import { apiClients, apiRequests, providerConnections, providerModels, taskAttempts, taskCheckpoints, taskEvents, tasks, type ChatMessage, type TaskPayload } from '../db/schema.js';
+import { apiRequests, providerConnections, providerModels, taskAttempts, taskCheckpoints, taskEvents, tasks, type ChatMessage, type TaskPayload } from '../db/schema.js';
 import type { RuntimeEnv } from '../env.js';
+import type { RoutedCompletion } from '../providers/types.js';
 import { HttpError } from '../utils/errors.js';
 import { createId } from '../utils/id.js';
 import { logEvent } from '../services/events.js';
@@ -64,8 +65,24 @@ function taskResponse(task: typeof tasks.$inferSelect) {
   };
 }
 
-function streamCompletion(id: string, created: number, model: string, content: string, finishReason: string | null): Response {
+function routingHeaders(routed: RoutedCompletion): Record<string, string> {
+  return {
+    'x-routed-provider': routed.providerKey,
+    'x-routed-model': routed.modelId,
+    'x-fallback-count': String(routed.fallbackCount ?? 0),
+    'x-route-latency-ms': String(routed.latencyMs),
+  };
+}
+
+function streamCompletion(
+  id: string,
+  created: number,
+  routed: RoutedCompletion,
+): Response {
   const encoder = new TextEncoder();
+  const model = routed.modelId;
+  const content = routed.completion.content;
+  const finishReason = routed.completion.finishReason;
   const frames = [
     { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] },
     { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content }, finish_reason: null }] },
@@ -84,6 +101,7 @@ function streamCompletion(id: string, created: number, model: string, content: s
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
+      ...routingHeaders(routed),
     },
   });
 }
@@ -91,25 +109,45 @@ function streamCompletion(id: string, created: number, model: string, content: s
 v1.get('/models', async (c) => {
   const db = getDatabase(c.env);
   await apiClient(db, c.req.header('authorization'), 'models');
+  const allowPaid = c.env.ALLOW_PAID_PROVIDERS === 'true';
+  const conditions = [
+    eq(providerConnections.enabled, true),
+    ne(providerConnections.health, 'invalid'),
+    inArray(providerConnections.health, ['healthy', 'cooldown', 'unknown']),
+    eq(providerModels.enabled, true),
+  ];
+  if (!allowPaid) conditions.push(eq(providerConnections.freeTier, true));
+
   const rows = await db.select({ connection: providerConnections, model: providerModels })
     .from(providerConnections)
     .innerJoin(providerModels, eq(providerModels.connectionId, providerConnections.id))
-    .where(and(
-      eq(providerConnections.enabled, true),
-      eq(providerConnections.freeTier, true),
-      inArray(providerConnections.health, ['healthy', 'cooldown']),
-      eq(providerModels.enabled, true),
-    ))
+    .where(and(...conditions))
     .orderBy(providerModels.priority);
+
+  const now = Date.now();
+  const aliases = [
+    { id: 'auto', object: 'model', created: Math.floor(now / 1000), owned_by: 'victorious-ai-studio', description: 'Smart automatic failover across healthy models by priority' },
+    { id: 'auto-fast', object: 'model', created: Math.floor(now / 1000), owned_by: 'victorious-ai-studio', description: 'Lowest-latency healthy model first with automatic failover' },
+    { id: 'auto-reasoning', object: 'model', created: Math.floor(now / 1000), owned_by: 'victorious-ai-studio', description: 'Prefers reasoning-capable models first with automatic failover' },
+  ];
   const data = [
-    { id: 'auto', object: 'model', created: Math.floor(Date.now() / 1000), owned_by: 'victorious-ai-studio' },
-    ...rows.map(({ connection, model }) => ({
-      id: `${connection.providerKey}/${model.modelId}`,
-      object: 'model',
-      created: Math.floor(model.createdAt.getTime() / 1000),
-      owned_by: connection.providerKey,
-      display_name: model.displayName,
-    })),
+    ...aliases,
+    ...rows.map(({ connection, model }) => {
+      const coolingDown = Boolean(
+        (model.cooldownUntil && model.cooldownUntil.getTime() > now)
+        || (connection.cooldownUntil && connection.cooldownUntil.getTime() > now),
+      );
+      return {
+        id: `${connection.providerKey}/${model.modelId}`,
+        object: 'model',
+        created: Math.floor(model.createdAt.getTime() / 1000),
+        owned_by: connection.providerKey,
+        display_name: model.displayName,
+        health: coolingDown && model.health === 'healthy' ? 'rate_limited' : model.health,
+        status_message: coolingDown ? (model.statusMessage || 'Cooling down') : model.statusMessage,
+        available: !coolingDown && connection.health !== 'invalid',
+      };
+    }),
   ];
   return c.json({ object: 'list', data });
 });
@@ -134,9 +172,10 @@ v1.post('/chat/completions', async (c) => {
     const created = Math.floor(Date.now() / 1000);
     const completionId = `chatcmpl_${crypto.randomUUID().replaceAll('-', '')}`;
     if (input.stream) {
-      // The gateway buffers provider output until a whole provider succeeds. This
-      // gives callers SSE framing without ever splicing two providers mid-stream.
-      return streamCompletion(completionId, created, routed.modelId, routed.completion.content, routed.completion.finishReason);
+      return streamCompletion(completionId, created, routed);
+    }
+    for (const [key, value] of Object.entries(routingHeaders(routed))) {
+      c.header(key, value);
     }
     return c.json({
       id: completionId,
@@ -154,6 +193,7 @@ v1.post('/chat/completions', async (c) => {
         total_tokens: routed.completion.usage.totalTokens,
       },
       provider: routed.providerKey,
+      fallback_count: routed.fallbackCount ?? 0,
     });
   } catch (error) {
     await finishClientRequest(db, request.requestId, request.startedAt, 'failed');
@@ -183,28 +223,63 @@ v1.post('/tasks', async (c) => {
     if (existing) return c.json(taskResponse(existing), existing.status === 'COMPLETED' ? 200 : 202);
   }
 
+  // Pass null for taskId before tasks row exists so PostgreSQL FK constraint is never violated!
+  const request = await beginClientRequest(db, client, '/v1/tasks', null, estimateInputTokens(messages), input.max_tokens ?? 2048);
   const taskId = createId('task');
-  const request = await beginClientRequest(db, client, '/v1/tasks', taskId, estimateInputTokens(messages), input.max_tokens ?? 2048);
-  const [task] = await db.insert(tasks).values({
-    id: taskId,
-    clientId: client.id,
-    idempotencyKey,
-    modelAlias: input.model,
-    payload,
-    status: 'QUEUED',
-    currentStage: 'queued',
-    maxRelayHops: input.max_relay_hops,
-  }).returning();
-  await db.update(apiRequests).set({ taskId }).where(eq(apiRequests.id, request.requestId));
-  await logEvent(db, taskId, 'task_queued', 'Task accepted and queued for execution.', { model: input.model });
-  await finishClientRequest(db, request.requestId, request.startedAt, 'queued');
+  let task: typeof tasks.$inferSelect | undefined;
+
+  if (idempotencyKey) {
+    const inserted = await db.insert(tasks).values({
+      id: taskId,
+      clientId: client.id,
+      idempotencyKey,
+      modelAlias: input.model,
+      payload,
+      status: 'QUEUED',
+      currentStage: 'queued',
+      maxRelayHops: input.max_relay_hops,
+    }).onConflictDoNothing().returning();
+    task = inserted[0];
+    if (!task) {
+      const [existing] = await db.select().from(tasks)
+        .where(and(eq(tasks.clientId, client.id), eq(tasks.idempotencyKey, idempotencyKey)))
+        .limit(1);
+      if (existing) {
+        await finishClientRequest(db, request.requestId, request.startedAt, 'queued', existing.id);
+        return c.json(taskResponse(existing), existing.status === 'COMPLETED' ? 200 : 202);
+      }
+    }
+  } else {
+    const inserted = await db.insert(tasks).values({
+      id: taskId,
+      clientId: client.id,
+      idempotencyKey: null,
+      modelAlias: input.model,
+      payload,
+      status: 'QUEUED',
+      currentStage: 'queued',
+      maxRelayHops: input.max_relay_hops,
+    }).returning();
+    task = inserted[0];
+  }
+
+  if (!task) throw new HttpError(500, 'Could not create task record.', 'task_creation_failed');
+
+  await finishClientRequest(db, request.requestId, request.startedAt, 'queued', task.id);
+  await logEvent(db, task.id, 'task_queued', 'Task accepted and queued for execution.', { model: input.model });
+
   try {
-    const waitUntil = c.executionCtx?.waitUntil
-      ? (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise)
-      : undefined;
-    await dispatchTask(c.env, taskId, waitUntil);
+    let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+    try {
+      waitUntil = c.executionCtx?.waitUntil
+        ? (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise)
+        : undefined;
+    } catch {
+      waitUntil = undefined;
+    }
+    await dispatchTask(c.env, task.id, waitUntil);
   } catch (error) {
-    await logEvent(db, taskId, 'queue_dispatch_failed', 'Task is persisted and will be picked up by recovery processing.', {
+    await logEvent(db, task.id, 'queue_dispatch_failed', 'Task is persisted and will be picked up by recovery processing.', {
       error: error instanceof Error ? error.message.slice(0, 250) : 'queue error',
     });
   }
@@ -244,9 +319,14 @@ v1.post('/tasks/:id/resume', async (c) => {
   const [updated] = await db.update(tasks).set({ status: 'QUEUED', currentStage: 'resuming', error: null, retryAt: null, attemptCount: 0, updatedAt: new Date() })
     .where(eq(tasks.id, task.id)).returning();
   await logEvent(db, task.id, 'task_resumed', 'Task was manually resumed.', {});
-  const waitUntil = c.executionCtx?.waitUntil
-    ? (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise)
-    : undefined;
+  let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+  try {
+    waitUntil = c.executionCtx?.waitUntil
+      ? (promise: Promise<unknown>) => c.executionCtx.waitUntil(promise)
+      : undefined;
+  } catch {
+    waitUntil = undefined;
+  }
   await dispatchTask(c.env, task.id, waitUntil);
   return c.json(taskResponse(updated), 202);
 });

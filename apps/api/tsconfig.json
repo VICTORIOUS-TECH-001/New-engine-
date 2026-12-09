@@ -4,5 +4,5 @@
     "types": ["node", "@cloudflare/workers-types", "vitest/globals"],
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "drizzle.config.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts"]
 }

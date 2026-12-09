@@ -16,7 +16,11 @@ A self-hosted AI gateway and dashboard: one OpenAI-compatible API for multiple a
 - AES-256-GCM encrypted provider credentials; high-entropy Victorious client keys are SHA-256 hashed and revealed only once.
 - Admin password login with a signed, HTTP-only session cookie.
 - Neon/PostgreSQL persistence for provider configuration, clients, requests, usage, tasks, attempts, checkpoints, activity, and audit records.
-- Per-client request-per-minute, daily-token, and monthly-token guardrails. Only connections explicitly marked as an authorized free-tier connection are eligible for routing.
+- **Unlimited by default.** This is a personal router: every client key (Fire Counsel and its mini-projects) gets unlimited requests and tokens. Optional per-client rate/token caps can still be switched on per key. Only connections explicitly marked as an authorized free-tier connection are eligible for routing.
+- **Per-model diagnostics with automatic failover.** Every model carries a health state and a plain-language badge (`Out of tokens / quota reached`, `Rate limited`, `Stuck / not responding (30s timeout)`, `Invalid or rejected API key`). A stuck model is cut over after a 30-second attempt timeout.
+- **Admin email alerts on pool exhaustion.** When every eligible model is out of tokens, rate limited or failing, the router emails the administrator with a per-model breakdown (Resend, Brevo, or a generic webhook), deduplicated for 30 minutes.
+- **Routing observability headers.** `X-Routed-Provider`, `X-Routed-Model`, `X-Fallback-Count` and `X-Route-Latency-Ms` are returned on JSON and SSE responses (and exposed through CORS).
+- **Provider onboarding auto-test.** A newly added provider or rotated key is tested immediately and is eligible for routing as soon as the test passes.
 - Interactive dark dashboard: endpoint copy bar, provider/model management, connection tests, task playground, active tasks, event feed, usage view, and Fire Counsel integration snippet.
 - Cloudflare Worker/Queue/Cron configuration and a Render Node deployment blueprint.
 
@@ -69,14 +73,17 @@ Apply the initial PostgreSQL schema:
 npm run db:migrate
 ```
 
-Run the API and dashboard in separate terminals:
+Run both the API and the dashboard with one command:
 
 ```bash
-npm run dev:api
-npm run dev:web
+npm run dev
 ```
 
-Open the Vite dashboard at `http://localhost:5173`. It proxies `/admin`, `/v1`, and `/health` to the local Hono API on port 8787. Sign in with `ADMIN_PASSWORD`, add a provider, test it, then create a Victorious API key under **API Access**.
+The runner starts the Hono API on `PORT` (default 8787) and Vite on `5173`, waits for the API to answer `/health`, and shuts both down cleanly on Ctrl+C. To run them separately use `npm run dev:api` and `npm run dev:web`.
+
+Open the Vite dashboard at `http://localhost:5173`. It proxies `/admin`, `/v1`, and `/health` to the local Hono API. Sign in with `ADMIN_PASSWORD`, add a provider (it is tested automatically on save), then create a Victorious API key under **API Access** — unlimited by default.
+
+Optional environment settings for this build: `MODEL_TIMEOUT_MS` (default `30000`), `ALLOW_PAID_PROVIDERS` (default `false`), `ADMIN_ALERT_EMAIL` (default `hillarymmaka@gmail.com`), and any one of `RESEND_API_KEY` / `BREVO_API_KEY` + `BREVO_SENDER_EMAIL` / `ALERT_WEBHOOK_URL` for exhaustion emails.
 
 ## Cloudflare deployment (recommended)
 
@@ -105,6 +112,9 @@ Cloudflare is the recommended first host for this project because the Worker can
    npx wrangler secret put ADMIN_PASSWORD
    npx wrangler secret put ADMIN_SESSION_SECRET
    npx wrangler secret put CREDENTIAL_ENCRYPTION_KEY
+   # Optional: exhaustion alert delivery (see "Exhaustion alerts" above)
+   npx wrangler secret put RESEND_API_KEY
+   npx wrangler secret put ADMIN_ALERT_EMAIL
    ```
 
 4. In Cloudflare Workers Builds, set the deploy command to `npm run deploy:cloudflare` from the repository root. Locally, deploy with:
@@ -185,6 +195,107 @@ curl "$AI_BASE_URL/tasks/TASK_ID" -H "Authorization: Bearer $AI_API_KEY"
 
 `$AI_BASE_URL` above is the `/v1` base, so the task route resolves to `/v1/tasks`. Keep Fire Counsel's legal database-first research policy and source verification in Fire Counsel; this gateway only routes inference.
 
+## Personal router mode (unlimited access)
+
+This deployment is a **private router for you** (Fire Counsel and its mini-projects), not a public multi-tenant service. That changes the default client behaviour:
+
+| Behaviour | Default |
+| --- | --- |
+| `api_clients.unlimited` | `true` |
+| Requests per minute | `0` (no limit) |
+| Daily token cap | `0` (no cap) |
+| Monthly token cap | `0` (no cap) |
+
+- Any client key whose name contains **Fire Counsel** is always treated as unlimited, even if limits were stored earlier.
+- To cap a key deliberately, create it with **Unlimited calls & tokens** unchecked, or use **Set limits** in *API Access*. Turning unlimited back on zeroes the stored caps.
+- The gate in `apps/api/src/services/usage.ts` skips all quota queries for unlimited clients, so a personal router adds no per-request accounting latency.
+
+## Model health, badges and 30-second failover
+
+Each provider model stores `health`, `status_message`, `last_error`, `failure_count`, `cooldown_until`, `last_latency_ms` and `last_success_at`. The dashboard renders this next to the model name:
+
+| Situation | Badge | Router action |
+| --- | --- | --- |
+| Quota/token limit reached (402, `insufficient_quota`, `RESOURCE_EXHAUSTED`) | `Out of tokens / quota reached` | 5-minute model cooldown, fail over immediately |
+| HTTP 429 / rate limit | `Rate limited · retry in Ns` | Cooldown from `Retry-After` (default 60s), fail over |
+| No response within `MODEL_TIMEOUT_MS` (30s) | `Stuck / not responding (30s timeout)` | 45-second cooldown, fail over; connection cools down after 2 failures |
+| 401 / rejected key | `Invalid or rejected API key` | Connection quarantined until a key is rotated and re-tested |
+| 404 / deprecated model | `Model unavailable` | 10-minute cooldown |
+| Safety refusal (content policy) | — | Failover **stops**; valid keys are not quarantined |
+
+Candidates are ordered circuit-breaker style: fewest recent failures first, then `auto-fast` by measured latency or `auto-reasoning` by reasoning-capable model IDs, then priority. **Reset** clears a single model's health and cooldown; **Add model** and **Remove** manage the roster inline; **Test connection** re-runs the live check.
+
+## Exhaustion alerts (email)
+
+When every eligible model is exhausted or failing, the router notifies the administrator (default `hillarymmaka@gmail.com`) with the full per-model breakdown. Delivery uses the first configured channel:
+
+1. **Resend** — recommended. 3,000 free emails/month, single API key, one HTTPS call.
+   ```env
+   RESEND_API_KEY=re_...
+   # ALERT_EMAIL_FROM=Victorious AI Studio <alerts@your-verified-domain.com>
+   ```
+   Without a verified domain, leave `ALERT_EMAIL_FROM` unset; the shared `onboarding@resend.dev` sender is used and mail can only be sent to the account owner's address — perfect for a personal router.
+2. **Brevo** — 300 free emails/day, no custom domain required (verify your own address as a sender).
+   ```env
+   BREVO_API_KEY=xkeysib-...
+   BREVO_SENDER_EMAIL=you@example.com
+   ```
+3. **Generic webhook** — Slack/Discord/Zapier/n8n/Make or your own endpoint; receives `{ event: "router.all_models_exhausted", recipientEmail, subject, message, models[], timestamp }`.
+   ```env
+   ALERT_WEBHOOK_URL=https://hooks.example.com/router
+   ```
+
+Notes:
+
+- Alerts are deduplicated for **30 minutes per route** so an outage cannot spam the inbox.
+- Every attempt is stored in `admin_alerts` and shown in *Settings → Exhaustion alerts*, with a **Send test alert** button.
+- With no channel configured, alerts are still logged (status `unconfigured`) and the exact missing variable is reported in the dashboard and in the API response.
+- Cloudflare Workers cannot open SMTP port 25/587, which is why delivery is HTTP-only.
+
+## Routing observability
+
+Every completion response carries the routing decision, so any client can audit failover:
+
+```bash
+curl -i "$AI_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $AI_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+```text
+x-routed-provider: cerebras
+x-routed-model: llama-3.3-70b
+x-fallback-count: 2
+x-route-latency-ms: 812
+retry-after: 45            # only when the whole pool is exhausted (503)
+```
+
+The same headers are sent with `stream: true`, and the admin chat view shows a per-message routing trace with the failure reason for each skipped model. `GET /v1/models` lists `auto`, `auto-fast`, `auto-reasoning` plus every configured model with `health`, `status_message` and `available`.
+
+## Provider onboarding and key hygiene
+
+- Adding a provider runs a real one-line completion against the first model on save. Success marks the connection `healthy` and it can route immediately; failure stores the exact diagnostic badge and keeps it out of rotation.
+- Rotating a key resets the connection and its models to healthy, then re-tests. A failed re-test leaves the provider paused rather than silently serving 401s.
+- Give each provider connection its own dedicated API key instead of sharing one key between several tools. Shared Gemini keys in particular hit a single free-tier request/token bucket, which looks like your router "breaking" when another tool is busy. Create a dedicated key in Google AI Studio for this router, and a separate one per heavy mini-project.
+- Free-tier quotas are per provider project/account and change without notice. Verify current terms; do not add paid fallbacks unless `ALLOW_PAID_PROVIDERS=true`.
+
+## Database migrations (SQL)
+
+Run the bundled runner:
+
+```bash
+npm run db:migrate
+```
+
+Or paste the SQL into the Neon SQL Editor (`apps/api/migrations/`, oldest first). `0002_personal_unlimited_and_alerts.sql` is idempotent and:
+
+1. adds per-model `health`, `status_message`, `last_error`, `failure_count`, `last_success_at`;
+2. defaults provider connections to `healthy` so existing rows route immediately;
+3. adds `api_clients.unlimited` (default `TRUE`) and zeroes the stored rate/token caps for Fire Counsel and every unlimited client;
+4. creates `admin_alerts` plus its deduplication indexes;
+5. records the migration version in `schema_migrations`.
+
 ## Provider setup
 
 The admin UI includes convenient presets for common services, but exact free-tier access, model identifiers, rate limits, and terms can change. Select the adapter and enter the model IDs available on the account you control. Use **OpenAI-compatible API** for compatible endpoints (including custom/free APIs not listed in the presets) or **Google Gemini API** for Gemini's native API. Adding another provider family requires implementing the small `ProviderAdapter` interface in `apps/api/src/providers/`.
@@ -195,7 +306,8 @@ The router only considers connections marked **Authorized free-tier connection**
 
 - `POST /v1/chat/completions` accepts text `messages`, `model`, `temperature`, `max_tokens`, and `stream`. `stream: true` returns SSE framing after a complete provider response has been buffered. This deliberately avoids mixing partial output from different providers; it is not token-by-token upstream streaming yet.
 - `POST /v1/tasks` returns a persistent task record. Poll `GET /v1/tasks/:id`; inspect `GET /v1/tasks/:id/events`; resume recoverable work with `POST /v1/tasks/:id/resume`; cancel with `POST /v1/tasks/:id/cancel`.
-- Provider failover is attempted before a response is emitted. Safety refusals stop failover. 429 cooldowns apply to the specific model; upstream 5xx/timeouts cool down the provider connection.
+- Provider failover is attempted before a response is emitted, with a 30-second timeout per attempt (`MODEL_TIMEOUT_MS`). Safety refusals stop failover. 429 cooldowns apply to the specific model; upstream 5xx/timeouts cool down the provider connection.
+- Responses include `X-Routed-Provider`, `X-Routed-Model`, `X-Fallback-Count` and `X-Route-Latency-Ms`. A fully exhausted pool returns `503` with `Retry-After` and triggers an admin alert email.
 - A task can hand off at most four times. Checkpoints preserve completed text and provider attempt history. A different model may still repeat part of a sentence, so output should be reviewed for high-stakes use.
 - Text chat is implemented first. Image inputs, provider-native token streaming, embeddings, tool/function calling, user registration, and multi-tenant admin roles are not part of this initial MVP.
 - A successful health check confirms the process is responding; configure a real Neon database before using protected routes.
