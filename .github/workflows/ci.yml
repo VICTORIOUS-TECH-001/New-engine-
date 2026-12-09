@@ -17,3 +17,9 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # Proves the Worker bundles for both the production and preview (versions upload)
+      # paths, which is what Cloudflare Workers Builds executes. No credentials needed.
+      - name: Validate Cloudflare Worker bundle
+        run: |
+          npx --yes wrangler@4.171.1 deploy --dry-run --config apps/api/wrangler.toml --outdir /tmp/wrangler-dry
+          npx --yes wrangler@4.171.1 versions upload --dry-run --config apps/api/wrangler.toml --outdir /tmp/wrangler-preview

@@ -15,7 +15,7 @@
     "typecheck": "npm run typecheck --workspace @vstudio/api && npm run typecheck --workspace @vstudio/web",
     "test": "npm run test --workspace @vstudio/api",
     "db:migrate": "npm run db:migrate --workspace @vstudio/api",
-    "deploy:cloudflare": "npm run deploy --workspace @vstudio/api"
+    "deploy:cloudflare": "node scripts/cloudflare-deploy.mjs"
   },
   "engines": {
     "node": ">=22.18.0",
