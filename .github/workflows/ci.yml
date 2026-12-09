@@ -20,6 +20,7 @@ jobs:
       # Proves the Worker bundles for both the production and preview (versions upload)
       # paths, which is what Cloudflare Workers Builds executes. No credentials needed.
       - name: Validate Cloudflare Worker bundle
+        # wrangler is installed in the API workspace, so run it from there.
         run: |
-          npx --yes wrangler@4.171.1 deploy --dry-run --config apps/api/wrangler.toml --outdir /tmp/wrangler-dry
-          npx --yes wrangler@4.171.1 versions upload --dry-run --config apps/api/wrangler.toml --outdir /tmp/wrangler-preview
+          npm exec --workspace @vstudio/api -- wrangler deploy --dry-run --config wrangler.toml --outdir /tmp/wrangler-dry
+          npm exec --workspace @vstudio/api -- wrangler versions upload --dry-run --config wrangler.toml --outdir /tmp/wrangler-preview
