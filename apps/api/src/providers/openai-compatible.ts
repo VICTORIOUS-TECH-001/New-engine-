@@ -6,7 +6,7 @@ function endpointFor(baseUrl: string): string {
   return /\/chat\/completions$/iu.test(root) ? root : `${root}/chat/completions`;
 }
 
-function parseRetryAfter(value: string | null): number | null {
+export function parseRetryAfter(value: string | null): number | null {
   if (!value) return null;
   const seconds = Number(value);
   if (Number.isFinite(seconds) && seconds >= 0) return Math.min(Math.ceil(seconds), 3600);
@@ -20,8 +20,13 @@ function errorMessage(payload: unknown): string {
     const error = (payload as { error?: unknown }).error;
     if (typeof error === 'string') return error.slice(0, 400);
     if (error && typeof error === 'object') {
+      const code = (error as { code?: unknown }).code;
+      const type = (error as { type?: unknown }).type;
       const message = (error as { message?: unknown }).message;
-      if (typeof message === 'string') return message.slice(0, 400);
+      const prefix = [code, type].filter((item): item is string => typeof item === 'string' && item.length > 0).join(' ');
+      if (typeof message === 'string') {
+        return `${prefix ? `${prefix}: ` : ''}${message}`.slice(0, 400);
+      }
     }
     const message = (payload as { message?: unknown }).message;
     if (typeof message === 'string') return message.slice(0, 400);
@@ -44,11 +49,12 @@ function getContent(value: unknown): string {
 export class OpenAICompatibleAdapter implements ProviderAdapter {
   async complete(connection: ProviderConnectionConfig, request: CompletionRequest): Promise<ProviderCompletion> {
     if (!connection.baseUrl) throw new ProviderError('This provider connection has no base URL.', 400, null, false);
-    const timeout = request.timeoutMs ?? 45_000;
+    const timeout = request.timeoutMs ?? 30_000;
     let response: Response;
     try {
       response = await fetch(endpointFor(connection.baseUrl), {
         method: 'POST',
+        redirect: 'error',
         headers: {
           authorization: `Bearer ${connection.apiKey}`,
           'content-type': 'application/json',
@@ -65,7 +71,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       });
     } catch (error) {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-        throw new ProviderError('Provider request timed out.', null, null, true);
+        throw new ProviderError(`Model timed out after ${Math.round(timeout / 1000)}s without responding.`, 408, null, true, false, 'timeout');
       }
       throw new ProviderError('Unable to reach the provider endpoint.', null, null, true);
     }
@@ -78,12 +84,13 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       body = { message: rawBody.slice(0, 300) };
     }
     if (!response.ok) {
-      const refusal = [400, 403].includes(response.status) && /safety|policy|content filter|blocked/iu.test(errorMessage(body));
+      const msg = errorMessage(body);
+      const refusal = [400, 403].includes(response.status) && /safety|content[_\s-]*filter|content[_\s-]*policy|moderation/iu.test(msg);
       throw new ProviderError(
-        errorMessage(body),
+        msg,
         response.status,
         parseRetryAfter(response.headers.get('retry-after')),
-        response.status === 429 || response.status >= 500 || response.status === 408,
+        !refusal,
         refusal,
       );
     }
@@ -91,14 +98,18 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const root = body as {
       id?: unknown;
       model?: unknown;
-      choices?: Array<{ message?: { content?: unknown; refusal?: unknown }; finish_reason?: unknown }>;
+      choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown; refusal?: unknown }; finish_reason?: unknown }>;
       usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown };
     };
     const choice = root.choices?.[0];
     if (!choice) throw new ProviderError('Provider response did not contain a completion.', 502, null, true);
     const content = getContent(choice.message?.content);
+    const refusalText = typeof choice.message?.refusal === 'string' ? choice.message.refusal : '';
     const finishReason = typeof choice.finish_reason === 'string' ? choice.finish_reason : null;
-    if (!content && typeof choice.message?.refusal !== 'string') {
+    if (finishReason === 'content_filter' && !content) {
+      throw new ProviderError(refusalText || 'Blocked by upstream safety filter.', 403, null, false, true, 'safety_refusal');
+    }
+    if (!content && !refusalText) {
       throw new ProviderError('Provider returned an empty completion.', 502, null, true);
     }
     const promptTokens = Number(root.usage?.prompt_tokens ?? 0) || 0;
@@ -107,7 +118,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     return {
       id: typeof root.id === 'string' ? root.id : `completion_${crypto.randomUUID()}`,
       model: typeof root.model === 'string' ? root.model : request.model,
-      content: content || String(choice.message?.refusal ?? ''),
+      content: content || refusalText,
       finishReason,
       usage: {
         promptTokens,

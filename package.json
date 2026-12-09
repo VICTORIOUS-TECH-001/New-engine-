@@ -8,7 +8,7 @@
     "apps/web"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace @vstudio/api & npm run dev --workspace @vstudio/web",
+    "dev": "node scripts/dev.mjs",
     "dev:api": "npm run dev --workspace @vstudio/api",
     "dev:web": "npm run dev --workspace @vstudio/web",
     "build": "npm run build --workspace @vstudio/web && npm run build --workspace @vstudio/api",

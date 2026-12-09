@@ -1,3 +1,5 @@
+export type ModelHealthStatus = 'healthy' | 'out_of_tokens' | 'rate_limited' | 'timeout' | 'error' | 'invalid' | 'unknown';
+
 export type ProviderModel = {
   id: string;
   modelId: string;
@@ -5,8 +7,13 @@ export type ProviderModel = {
   capabilities: string[];
   enabled: boolean;
   priority: number;
+  health: ModelHealthStatus;
+  statusMessage: string | null;
+  lastError: string | null;
+  failureCount: number;
   cooldownUntil: string | null;
   lastLatencyMs: number | null;
+  lastSuccessAt?: string | null;
 };
 
 export type Provider = {
@@ -52,6 +59,7 @@ export type StudioEvent = {
 export type ApiClient = {
   id: string;
   name: string;
+  unlimited: boolean;
   requestsPerMinute: number;
   dailyTokenLimit: number;
   monthlyTokenLimit: number;
@@ -69,6 +77,8 @@ export type Summary = {
     tokensToday: number;
     enabledProviders: number;
     healthyModels: number;
+    exhaustedModels?: number;
+    activeTasks?: number;
   };
   providers: Provider[];
   tasks: StudioTask[];
@@ -88,6 +98,15 @@ export type AdminChatCompletion = {
   created: number;
   model: string;
   provider: string;
+  fallback_count?: number;
+  attempted_routes?: {
+    providerKey: string;
+    providerName: string;
+    modelId: string;
+    status: 'failed' | 'success';
+    reason?: string;
+    latencyMs: number;
+  }[];
   choices: {
     index: number;
     message: { role: 'assistant'; content: string };
@@ -117,4 +136,25 @@ export type TaskDetails = {
     output: string | null;
     createdAt: string;
   }[];
+};
+
+export type AdminAlertRecord = {
+  id: string;
+  alertKey: string;
+  recipientEmail: string;
+  subject: string;
+  body: string;
+  channel: string;
+  status: string;
+  error: string | null;
+  createdAt: string;
+};
+
+export type SettingsResponse = {
+  endpoint: string;
+  adminAlertEmail: string;
+  modelTimeoutSeconds: number;
+  configured: Record<string, boolean>;
+  adapters: string[];
+  hosting: string;
 };

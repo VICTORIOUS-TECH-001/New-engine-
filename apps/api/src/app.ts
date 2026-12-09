@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
-import type { RuntimeEnv } from './env.js';
+import { isEmailAlertConfigured, resolveAdminAlertEmail, type RuntimeEnv } from './env.js';
 import { HttpError } from './utils/errors.js';
 import adminRoutes from './routes/admin.js';
 import v1Routes from './routes/v1.js';
@@ -14,6 +14,7 @@ export function createApp() {
     const middleware = cors({
       origin: configured.includes('*') ? '*' : configured,
       allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+      exposeHeaders: ['X-Routed-Provider', 'X-Routed-Model', 'X-Fallback-Count', 'X-Route-Latency-Ms', 'Retry-After'],
       allowMethods: ['GET', 'POST', 'OPTIONS'],
       maxAge: 600,
     });
@@ -32,11 +33,14 @@ export function createApp() {
   app.get('/health', (c) => c.json({
     status: 'ok',
     service: 'victorious-ai-studio',
+    mode: 'personal-unlimited-router',
     timestamp: new Date().toISOString(),
     configured: {
       database: Boolean(c.env.DATABASE_URL),
       credentialVault: Boolean(c.env.CREDENTIAL_ENCRYPTION_KEY),
       taskQueue: Boolean(c.env.TASK_QUEUE),
+      emailAlerts: isEmailAlertConfigured(c.env),
+      alertRecipient: resolveAdminAlertEmail(c.env),
     },
   }));
 

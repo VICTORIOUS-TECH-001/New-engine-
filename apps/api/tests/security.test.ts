@@ -39,3 +39,39 @@ describe('provider endpoint validation', () => {
     expect(() => validateProviderBaseUrl('https://127.0.0.1/v1')).toThrow(/private\/local/u);
   });
 });
+
+describe('provider endpoint SSRF hardening', () => {
+  it('rejects IPv4-mapped IPv6 loopback in both notations', () => {
+    expect(() => validateProviderBaseUrl('https://[::ffff:127.0.0.1]/v1')).toThrow(/private\/local/u);
+    expect(() => validateProviderBaseUrl('https://[::ffff:7f00:1]/v1')).toThrow(/private\/local/u);
+  });
+
+  it('rejects CGNAT, benchmark, multicast and link-local ranges', () => {
+    expect(() => validateProviderBaseUrl('https://100.64.12.9/v1')).toThrow(/private\/local/u);
+    expect(() => validateProviderBaseUrl('https://198.18.4.2/v1')).toThrow(/private\/local/u);
+    expect(() => validateProviderBaseUrl('https://224.0.0.1/v1')).toThrow(/private\/local/u);
+    expect(() => validateProviderBaseUrl('https://169.254.169.254/latest/meta-data')).toThrow(/private\/local/u);
+    expect(() => validateProviderBaseUrl('https://[fd00::1]/v1')).toThrow(/private\/local/u);
+    expect(() => validateProviderBaseUrl('https://metadata.google.internal/v1')).toThrow(/private\/local/u);
+  });
+
+  it('rejects embedded credentials, query strings and fragments', () => {
+    expect(() => validateProviderBaseUrl('https://user:pass@api.example.com/v1')).toThrow(/private\/local|credentials/u);
+    expect(() => validateProviderBaseUrl('https://api.example.com/v1?key=leak')).toThrow(/private\/local|credentials/u);
+    expect(() => validateProviderBaseUrl('https://api.example.com/v1#frag')).toThrow(/private\/local|credentials/u);
+  });
+
+  it('normalises trailing slashes on an accepted public endpoint', () => {
+    expect(validateProviderBaseUrl('https://api.groq.com/openai/v1/')).toBe('https://api.groq.com/openai/v1');
+  });
+
+  it('allows a localhost HTTP endpoint only in explicit development mode', () => {
+    expect(() => validateProviderBaseUrl('http://localhost:11434/v1', false, false)).toThrow(/HTTPS/u);
+    expect(validateProviderBaseUrl('http://localhost:11434/v1', false, true)).toBe('http://localhost:11434/v1');
+  });
+
+  it('permits the Gemini default endpoint shorthand', () => {
+    expect(validateProviderBaseUrl(null, true)).toBeNull();
+    expect(() => validateProviderBaseUrl(null, false)).toThrow(/required/u);
+  });
+});

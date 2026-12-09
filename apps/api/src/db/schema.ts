@@ -20,6 +20,8 @@ export type TaskPayload = {
   max_tokens?: number;
 };
 
+export type ModelHealthStatus = 'healthy' | 'out_of_tokens' | 'rate_limited' | 'timeout' | 'error' | 'invalid' | 'unknown';
+
 export const providerConnections = pgTable(
   'provider_connections',
   {
@@ -31,7 +33,7 @@ export const providerConnections = pgTable(
     encryptedApiKey: text('encrypted_api_key').notNull(),
     freeTier: boolean('free_tier').notNull().default(true),
     enabled: boolean('enabled').notNull().default(true),
-    health: text('health').notNull().default('unknown'),
+    health: text('health').notNull().default('healthy'),
     cooldownUntil: timestamp('cooldown_until', { withTimezone: true }),
     lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
     lastError: text('last_error'),
@@ -53,8 +55,13 @@ export const providerModels = pgTable(
     capabilities: jsonb('capabilities').$type<string[]>().notNull().default(['chat']),
     enabled: boolean('enabled').notNull().default(true),
     priority: integer('priority').notNull().default(100),
+    health: text('health').$type<ModelHealthStatus>().notNull().default('healthy'),
+    statusMessage: text('status_message'),
+    lastError: text('last_error'),
+    failureCount: integer('failure_count').notNull().default(0),
     cooldownUntil: timestamp('cooldown_until', { withTimezone: true }),
     lastLatencyMs: integer('last_latency_ms'),
+    lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -71,9 +78,10 @@ export const apiClients = pgTable(
     name: text('name').notNull(),
     keyHash: text('key_hash').notNull().unique(),
     permissions: jsonb('permissions').$type<ChatPermission[]>().notNull().default(['chat', 'tasks', 'models']),
-    requestsPerMinute: integer('requests_per_minute').notNull().default(30),
-    dailyTokenLimit: integer('daily_token_limit').notNull().default(100000),
-    monthlyTokenLimit: integer('monthly_token_limit').notNull().default(3000000),
+    unlimited: boolean('unlimited').notNull().default(true),
+    requestsPerMinute: integer('requests_per_minute').notNull().default(0),
+    dailyTokenLimit: integer('daily_token_limit').notNull().default(0),
+    monthlyTokenLimit: integer('monthly_token_limit').notNull().default(0),
     enabled: boolean('enabled').notNull().default(true),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -203,6 +211,26 @@ export const auditLogs = pgTable(
   (table) => [index('audit_logs_created_idx').on(table.createdAt)],
 );
 
+export const adminAlerts = pgTable(
+  'admin_alerts',
+  {
+    id: text('id').primaryKey(),
+    alertKey: text('alert_key').notNull(),
+    recipientEmail: text('recipient_email').notNull(),
+    subject: text('subject').notNull(),
+    body: text('body').notNull(),
+    channel: text('channel').notNull().default('none'),
+    status: text('status').notNull().default('pending'),
+    error: text('error'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('admin_alerts_key_created_idx').on(table.alertKey, table.createdAt),
+    index('admin_alerts_created_idx').on(table.createdAt),
+  ],
+);
+
 export const schema = {
   providerConnections,
   providerModels,
@@ -214,4 +242,5 @@ export const schema = {
   apiRequests,
   usageRecords,
   auditLogs,
+  adminAlerts,
 };
