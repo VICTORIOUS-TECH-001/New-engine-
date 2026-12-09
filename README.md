@@ -131,7 +131,7 @@ Set these on the Worker's **Settings → Build** page:
 
 | Setting | Value |
 | --- | --- |
-| Git repository | this repository |
+| Git repository | this repository (Worker name `new-engine`, per `apps/api/wrangler.toml`) |
 | Production branch | `main` |
 | Root directory | `/` (repository root — not `apps/api`) |
 | Build command | `npm ci --include=dev && npm run build` |

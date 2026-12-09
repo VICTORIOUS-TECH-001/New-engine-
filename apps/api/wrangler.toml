@@ -1,4 +1,6 @@
-name = "victorious-ai-studio-api"
+# Must match the Worker the Cloudflare Git project deploys to, otherwise a manual
+# `npm run deploy:cloudflare` targets a different Worker that has no secrets.
+name = "new-engine"
 main = "src/worker.ts"
 compatibility_date = "2026-12-07"
 compatibility_flags = ["nodejs_compat"]
