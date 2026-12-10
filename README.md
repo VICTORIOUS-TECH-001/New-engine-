@@ -125,6 +125,33 @@ Cloudflare is the recommended first host for this project because the Worker can
 
    The API workspace deploy script invokes a pinned Wrangler CLI version, so the deploy step does not depend on a globally installed `wrangler` binary. `apps/api/wrangler.toml` binds the Worker to the built dashboard assets, the `vstudio-tasks` queue, a dead-letter queue, and a five-minute recovery cron. Review the Wrangler plan limits and queue configuration for your account before public launch.
 
+### Workers Builds settings (exact values that work)
+
+Set these on the Worker's **Settings → Build** page:
+
+| Setting | Value |
+| --- | --- |
+| Git repository | this repository (Worker name `new-engine`, per `apps/api/wrangler.toml`) |
+| Production branch | `main` |
+| Root directory | `/` (repository root — not `apps/api`) |
+| Build command | `npm ci --include=dev && npm run build` |
+| Deploy command | `npm run deploy:cloudflare` |
+| Node version | `22.18.0` (or newer 22.x) |
+
+`npm run deploy:cloudflare` runs `scripts/cloudflare-deploy.mjs`, which builds the dashboard if `apps/web/dist` is missing, creates `vstudio-tasks` and `vstudio-tasks-dead-letter` if they do not exist yet, validates **both** the production (`wrangler deploy`) and preview (`wrangler versions upload`) bundles, and only then deploys. Every failure is reported with a specific cause instead of a bare "Failed" badge.
+
+If the dashboard's deploy command is a plain `npx wrangler deploy`, it runs from the repository root where there is no `wrangler.toml`; either switch it to `npm run deploy:cloudflare` or pass the config explicitly: `npx wrangler deploy --config apps/api/wrangler.toml`.
+
+### When a PR preview build fails but `main` deploys
+
+Cloudflare builds two things for a connected repository: the production Worker (on `main`) and a **preview version** for each pull request. A preview needs its own prerequisites, so a green `main` deploy can coexist with failing PR builds:
+
+- **Preview URLs need a registered `workers.dev` subdomain.** Workers & Pages → your account → *Your subdomain* → register one. Without it, preview creation fails while production deploys still work.
+- **The project must point at an existing Worker.** A project whose Worker was renamed or deleted fails with `Preview creation failed: This Worker does not exist on your account.` Fix the Worker name in the project settings or delete the stale project.
+- **Only one project per Worker.** If two Git-connected projects (`new-engine`, `aistudio`, …) target the same repository, both are built on every push; disable or delete the ones you do not use.
+- **Queues must exist** for the account the preview deploys into — handled by `npm run deploy:cloudflare`, but a project running plain `wrangler deploy` will fail here first.
+- Open the failing build's log (the **Failed** link in the PR comment) and read the last 20 lines: Cloudflare always states the exact reason there. `npm run deploy:cloudflare` mirrors those checks locally, and CI runs `wrangler deploy --dry-run` plus `wrangler versions upload --dry-run` on every push, so a bundling regression now fails in GitHub Actions instead of only in Cloudflare.
+
 5. Visit the deployed Worker URL and sign in. Add provider credentials through the dashboard; never put upstream provider keys in a `wrangler.toml` vars block.
 
 ## Render deployment
@@ -295,6 +322,17 @@ Or paste the SQL into the Neon SQL Editor (`apps/api/migrations/`, oldest first)
 3. adds `api_clients.unlimited` (default `TRUE`) and zeroes the stored rate/token caps for Fire Counsel and every unlimited client;
 4. creates `admin_alerts` plus its deduplication indexes;
 5. records the migration version in `schema_migrations`.
+
+### Revoking client keys and issuing a new one
+
+`scripts/sql/reset-and-reissue-keys.sql` holds the copy-paste SQL for the Neon SQL Editor, in escalating order:
+
+- **A — revoke only.** `DELETE FROM api_clients;` Keys stop working immediately (401); usage history is kept with `client_id = NULL`.
+- **B — fresh start (recommended).** Revokes keys and clears tasks, attempts, checkpoints, events, requests, usage, alerts and audit rows. Provider pool and upstream keys are untouched.
+- **C — full wipe (destructive).** `TRUNCATE ... CASCADE` over every table including `provider_connections` / `provider_models`; every provider and upstream key must be re-added afterwards.
+- **D — issue a new Fire Counsel key from SQL.** `api_clients.key_hash` is `sha256_hex(raw_key)`, so a key minted in SQL is only valid if you hash the exact string you hand to Fire Counsel. Run `D1` (shows the plaintext key), then `D2` with that value pasted over `PASTE_KEY_HERE`. `pgcrypto` provides `digest()`.
+
+The dashboard alternative (**API Access → Create key**) is equivalent and simpler: it generates `vst_…`, stores the hash and shows the key once, with `unlimited` forced on for any client named "Fire Counsel".
 
 ## Provider setup
 
