@@ -1,8 +1,9 @@
 import type { ProviderAdapter, ProviderCompletion, ProviderConnectionConfig, CompletionRequest } from './types.js';
 import { ProviderError } from './types.js';
+import { describeFetchFailure, fetchWithRetry, normaliseBaseUrl, sanitiseApiKey } from './transport.js';
 
-function endpointFor(baseUrl: string): string {
-  const root = baseUrl.replace(/\/+$/u, '');
+function endpointFor(baseUrl: string | null): string {
+  const root = normaliseBaseUrl(baseUrl);
   return /\/chat\/completions$/iu.test(root) ? root : `${root}/chat/completions`;
 }
 
@@ -48,15 +49,23 @@ function getContent(value: unknown): string {
 
 export class OpenAICompatibleAdapter implements ProviderAdapter {
   async complete(connection: ProviderConnectionConfig, request: CompletionRequest): Promise<ProviderCompletion> {
-    if (!connection.baseUrl) throw new ProviderError('This provider connection has no base URL.', 400, null, false);
+    const endpoint = endpointFor(connection.baseUrl);
+    if (!endpoint) throw new ProviderError('This provider connection has no base URL.', 400, null, false);
+    if (!/^https?:\/\/\S+$/iu.test(endpoint)) {
+      throw new ProviderError(`This provider's base URL is not a valid http(s) URL: ${endpoint.slice(0, 80)}`, 400, null, false);
+    }
+    const apiKey = sanitiseApiKey(connection.apiKey);
+    if (!apiKey) throw new ProviderError('This provider connection has no usable API key.', 401, null, false, false, 'auth');
     const timeout = request.timeoutMs ?? 30_000;
     let response: Response;
     try {
-      response = await fetch(endpointFor(connection.baseUrl), {
+      response = await fetchWithRetry(endpoint, {
         method: 'POST',
-        redirect: 'error',
+        // Never 'error': a single 301/302 from a provider edge (http->https,
+        // CDN hop, trailing-slash rewrite) used to be reported as an unreachable
+        // endpoint. Following redirects is the standard, forgiving behaviour.
         headers: {
-          authorization: `Bearer ${connection.apiKey}`,
+          authorization: `Bearer ${apiKey}`,
           'content-type': 'application/json',
           accept: 'application/json',
         },
@@ -73,7 +82,14 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
         throw new ProviderError(`Model timed out after ${Math.round(timeout / 1000)}s without responding.`, 408, null, true, false, 'timeout');
       }
-      throw new ProviderError('Unable to reach the provider endpoint.', null, null, true);
+      // Keep the real cause visible: the dashboard badge and the task log are
+      // the only debugging surface for a Worker, so masking it is a bug.
+      throw new ProviderError(
+        `Unable to reach the provider endpoint (${describeFetchFailure(error)}).`,
+        null,
+        null,
+        true,
+      );
     }
 
     const rawBody = await response.text();

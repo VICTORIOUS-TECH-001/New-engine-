@@ -1,5 +1,6 @@
 import type { ProviderAdapter, ProviderCompletion, ProviderConnectionConfig, CompletionRequest } from './types.js';
 import { parseRetryAfter } from './openai-compatible.js';
+import { describeFetchFailure, fetchWithRetry, normaliseBaseUrl, sanitiseApiKey } from './transport.js';
 import { ProviderError } from './types.js';
 
 function readError(payload: unknown): string {
@@ -39,7 +40,7 @@ function buildGeminiContents(messages: CompletionRequest['messages']): Array<{ r
 
 export class GeminiAdapter implements ProviderAdapter {
   async complete(connection: ProviderConnectionConfig, request: CompletionRequest): Promise<ProviderCompletion> {
-    const base = (connection.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/u, '');
+    const base = normaliseBaseUrl(connection.baseUrl || 'https://generativelanguage.googleapis.com/v1beta');
     const model = encodeURIComponent(request.model);
     const endpoint = `${base}/models/${model}:generateContent`;
     const systemText = request.messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n');
@@ -48,12 +49,11 @@ export class GeminiAdapter implements ProviderAdapter {
 
     let response: Response;
     try {
-      response = await fetch(endpoint, {
+      response = await fetchWithRetry(endpoint, {
         method: 'POST',
-        redirect: 'error',
         headers: {
           'content-type': 'application/json',
-          'x-goog-api-key': connection.apiKey,
+          'x-goog-api-key': sanitiseApiKey(connection.apiKey),
         },
         body: JSON.stringify({
           ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
@@ -69,7 +69,7 @@ export class GeminiAdapter implements ProviderAdapter {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
         throw new ProviderError(`Gemini model timed out after ${Math.round(timeout / 1000)}s without responding.`, 408, null, true, false, 'timeout');
       }
-      throw new ProviderError('Unable to reach the Gemini endpoint.', null, null, true);
+      throw new ProviderError(`Unable to reach the Gemini endpoint (${describeFetchFailure(error)}).`, null, null, true);
     }
 
     const rawBody = await response.text();

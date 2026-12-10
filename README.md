@@ -279,6 +279,28 @@ Notes:
 - With no channel configured, alerts are still logged (status `unconfigured`) and the exact missing variable is reported in the dashboard and in the API response.
 - Cloudflare Workers cannot open SMTP port 25/587, which is why delivery is HTTP-only.
 
+## Troubleshooting: "Unable to reach the provider endpoint"
+
+That message means **no HTTP response was received at all** — DNS, TCP, TLS or request construction failed before the provider could answer. It is never a spent quota: a quota rejection is a real HTTP response (`429`, `402`, `RESOURCE_EXHAUSTED`) and is classified as *Out of tokens* / *Rate limited* instead.
+
+Free tiers also do not share one reset clock, so "it resets at midnight" is not a valid assumption:
+
+| Provider | Reset behaviour |
+| --- | --- |
+| Groq | per-minute rate window **and** a daily token/request cap |
+| Google Gemini | daily quota resets at midnight **Pacific Time**, not UTC |
+| Cloudflare Workers AI | daily free neuron allowance resets **00:00 UTC** |
+| OpenRouter `:free` models | dynamic throttling, not a fixed daily counter |
+| NVIDIA NIM | rolling **~40 requests/minute**, no published daily counter |
+| SambaNova / Z.AI | per-account limits that change without notice |
+
+What to do when a provider goes unreachable:
+
+1. **Read the badge.** The adapter now records the real exception (`TypeError: Invalid value`, `getaddrinfo ENOTFOUND …`, `Network connection lost`, …) instead of one opaque sentence. Long text wraps on mobile.
+2. **Probe the transport directly.** While signed in, open `/admin/providers/<providerId>/diagnose`. It performs one plain `GET` against the base URL (`/models`) without touching health, cooldowns or usage, and returns `reachable`, `status`, `latencyMs`, the raw body or the exact exception plus a hint.
+3. **Fix the usual causes.** A key with a trailing newline, zero-width character or a pasted `Bearer ` prefix; a base URL missing `https://` or missing the API path (`/openai/v1`, `/api/v1`, `/api/paas/v4`, `/client/v4/accounts/<id>/ai/v1`); a region where the provider is blocked.
+4. **Press Test.** The adapter normalises the base URL (adds the scheme, drops trailing slashes), strips control/zero-width characters from the key, follows redirects instead of rejecting them, retries once on a dropped connection, and only then records a failure.
+
 ## Routing observability
 
 Every completion response carries the routing decision, so any client can audit failover:

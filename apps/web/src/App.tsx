@@ -38,6 +38,71 @@ function StatusPill({ status }: { status: string }) {
 }
 
 /**
+ * Turn a raw provider error string into a short, truthful badge label.
+ *
+ * The router used to record one opaque "Unable to reach the provider endpoint."
+ * for every transport failure, which made a bad key, a typo in a base URL and a
+ * genuinely empty quota look identical. The adapter now records the real cause,
+ * so the badge names the class of failure and the tooltip keeps the full text.
+ */
+function classifyFailure(text: string): { tone: string; label: string } {
+  const value = text.toLowerCase();
+  if (/unable to reach|cannot reach|network connection lost|enotfound|econnrefused|econnreset|dns|fetch failed|invalid value/iu.test(value)) {
+    return { tone: 'error', label: 'Endpoint unreachable from Worker' };
+  }
+  if (/401|403|invalid api key|invalid_api_key|unauthori[sz]ed|incorrect api key/iu.test(value)) {
+    return { tone: 'invalid', label: 'API key rejected by provider' };
+  }
+  if (/429|rate limit|too many requests/iu.test(value)) {
+    return { tone: 'rate_limited', label: 'Rate limited by provider' };
+  }
+  if (/quota|out of tokens|insufficient|402/iu.test(value)) {
+    return { tone: 'out_of_tokens', label: 'Out of tokens / quota reached' };
+  }
+  return { tone: 'error', label: text.length > 58 ? `${text.slice(0, 57)}…` : text };
+}
+
+/**
+ * Why is nothing routable? Read the recorded model errors and name the real
+ * cause instead of blaming an exhausted daily quota for every outage.
+ */
+function describeOutage(providers: Provider[]): { title: string; body: string; tone: string } {
+  const errors = providers
+    .filter((provider) => provider.enabled && provider.freeTier)
+    .flatMap((provider) => provider.models.filter((model) => model.enabled))
+    .map((model) => `${model.lastError ?? ''} ${model.statusMessage ?? ''}`)
+    .join(' ')
+    .toLowerCase();
+
+  if (/unable to reach|cannot reach|network connection lost|enotfound|econnrefused|econnreset|dns|invalid value/iu.test(errors)) {
+    return {
+      tone: 'transport',
+      title: 'The Worker cannot reach any provider.',
+      body: 'This is a transport failure, not a spent daily quota: key creation, base URL validity, outbound DNS or the key exposing a rejected header. Open the provider pool, press Test on one provider and read the exact error now shown on the badge — then check the base URL and re-paste the key.',
+    };
+  }
+  if (/401|403|invalid api key|invalid_api_key|unauthori[sz]ed/iu.test(errors)) {
+    return {
+      tone: 'auth',
+      title: 'Every provider rejected its API key.',
+      body: 'Upstream answered with an authentication error. Re-paste each key (a stray space, newline or hidden character is enough) and press Test. Rotating a key resets the connection and re-tests it immediately.',
+    };
+  }
+  if (/429|rate limit|too many requests|quota|out of tokens/iu.test(errors)) {
+    return {
+      tone: 'quota',
+      title: 'All AI models are out of tokens or rate limited.',
+      body: 'Every eligible model is rate limited or out of quota. Free tiers reset on different clocks — some per minute, some daily at midnight UTC, some at midnight Pacific — so recovery time depends on the provider. Fire Counsel requests fail over automatically until one recovers; add another model or provider to keep a hot spare.',
+    };
+  }
+  return {
+    tone: 'unknown',
+    title: 'No model is available right now.',
+    body: 'Every eligible model is cooling down or failing. Open the provider pool to see the per-model reason, reset a cooldown, or add another free-tier model.',
+  };
+}
+
+/**
  * A model is "in trouble" whenever its recorded health leaves the healthy state or a
  * cooldown window is still open. The label is written in plain language so the operator can
  * see immediately why the router skipped it, instead of decoding a status code.
@@ -57,10 +122,10 @@ function modelIssue(model: ProviderModel): { tone: string; label: string } | nul
     case 'invalid':
       return { tone: 'invalid', label: 'Invalid or rejected API key' };
     case 'error':
-      return { tone: 'error', label: model.statusMessage || 'Provider error' };
+      return classifyFailure(model.lastError || model.statusMessage || 'Provider error');
     default:
       if (cooling) return { tone: 'rate_limited', label: `Cooling down · ${secondsLeft}s` };
-      if (model.failureCount > 0 && model.lastError) return { tone: 'error', label: model.lastError };
+      if (model.failureCount > 0 && model.lastError) return classifyFailure(model.lastError);
       return null;
   }
 }
@@ -181,7 +246,15 @@ function ProviderStatus({ providers, onManage }: { providers: Provider[]; onMana
     <div className="panel-heading compact"><div><span className="section-icon cyan"><Share2Icon /></span><h2>Provider pool status</h2></div><button className="text-button" onClick={onManage}>Manage <ArrowRight size={14} /></button></div>
     {!active.length ? <div className="empty-state small"><div className="empty-icon"><Cpu size={19} /></div><strong>No providers connected</strong><span>Add a free-tier key to start routing.</span><button className="button small-button" onClick={onManage}><Plus size={14} /> Add provider</button></div> : <div className="provider-status-list">{active.slice(0, 5).map((provider, index) => {
       const enabledModels = provider.models.filter((model) => model.enabled);
-      const status = provider.health === 'healthy' ? 'Healthy' : provider.health === 'invalid' ? 'Needs attention' : provider.health === 'cooldown' ? 'Cooling down' : 'Not tested';
+      const failureText = provider.models.map((model) => model.lastError ?? '').join(' ').toLowerCase();
+      const unreachable = /unable to reach|cannot reach|network connection lost|enotfound|econnrefused/iu.test(failureText);
+      const status = provider.health === 'healthy'
+        ? 'Healthy'
+        : provider.health === 'invalid'
+          ? 'Needs attention'
+          : provider.health === 'cooldown'
+            ? (unreachable ? 'Unreachable' : 'Cooling down')
+            : 'Not tested';
       const fill = provider.health === 'healthy' ? 96 : provider.health === 'invalid' ? 22 : provider.health === 'cooldown' ? 48 : 70;
       return <div className="provider-health-row" key={provider.id}><div className="provider-row-top"><span className={`provider-symbol provider-${index % 5}`}>{provider.name.slice(0, 1)}</span><strong>{provider.name}</strong><span className={`health-label ${provider.health === 'healthy' ? 'healthy' : ''}`}>{status}</span></div><div className="health-progress"><span className={`progress-${index % 5}`} style={{ width: `${fill}%` }} /></div><div className="provider-row-meta"><span>{enabledModels.length} model{enabledModels.length === 1 ? '' : 's'} · {provider.adapter === 'gemini' ? 'Gemini API' : 'OpenAI-compatible'}</span><span>{provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs ? `${provider.models.find((model) => model.lastLatencyMs)?.lastLatencyMs} ms` : '—'}</span></div>{provider.models.filter((model) => model.enabled && modelIssue(model)).slice(0, 2).map((model) => <div className="provider-row-issue" key={model.id}><ModelIssueBadge model={model} /><span>{model.displayName || model.modelId}</span></div>)}</div>;
     })}</div>}
@@ -957,6 +1030,7 @@ function App() {
   const eligibleModelCount = providers
     .filter((provider) => provider.enabled && provider.freeTier)
     .flatMap((provider) => provider.models.filter((model) => model.enabled)).length;
+  const outage = describeOutage(providers);
 
   const pageNames: Record<Page, { title: string; subtitle: string }> = {
     dashboard: { title: 'Your AI command center', subtitle: 'Monitor routing, tasks and provider health in one place.' },
@@ -972,7 +1046,7 @@ function App() {
       <header className="topbar"><button className="icon-button menu-button" onClick={() => setMobileOpen(true)} aria-label="Open menu"><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={13} /><strong>{pageNames[page].title}</strong></div><div className="topbar-actions"><span className="topbar-plan"><Gift size={16} /><span>{eligibleModelCount ? `${readyModelCount}/${eligibleModelCount} models ready` : 'Free-tier routing'}</span></span><button className="icon-button notification-button" title="System notifications"><Bell size={18} /><i /></button><div className="user-profile"><div className="user-avatar">V</div><span><strong>Studio Admin</strong><small>Owner</small></span><ChevronDown size={14} /></div><button className="icon-button refresh-top" title="Refresh" onClick={() => void refreshAll()}>{loading ? <LoaderCircle size={17} className="spin" /> : <RefreshCw size={16} />}</button></div></header>
       <div className="content-scroll"><div className="content-wrap">
         <div className="welcome-row"><div><span className="eyebrow">{page === 'dashboard' ? `${new Intl.DateTimeFormat(undefined, { weekday: 'long' }).format(new Date()).toUpperCase()} · YOUR STUDIO` : 'VICTORIOUS AI STUDIO'}</span><h1>{pageNames[page].title}</h1><p>{pageNames[page].subtitle}</p></div>{page === 'dashboard' && <div className="live-indicator"><i /> System live <span>·</span> {providers.length} providers</div>}</div>
-        {page === 'dashboard' && <>{(eligibleModelCount > 0 && readyModelCount === 0) && <div className="exhaustion-banner" role="status"><div><strong>All AI models are out of tokens or unavailable.</strong><span>Every eligible model is rate limited, out of quota or failing. Fire Counsel requests will fail over until a model recovers — add a model, reset a cooldown, or rotate a provider key.</span></div><button className="button outline small-button" onClick={() => setPage('providers')}><Network size={14} /> Open provider pool</button></div>}<EndpointBar endpoint={endpoint} /><DashboardPage summary={summary} onManage={() => setPage('providers')} onTaskCreated={async () => { await refreshSummary(); notify('Task queued for execution.'); }} onViewAll={() => setPage('tasks')} onSelectTask={(id) => void openTask(id)} onApi={() => setPage('api')} /></>}
+        {page === 'dashboard' && <>{(eligibleModelCount > 0 && readyModelCount === 0) && <div className={`exhaustion-banner ${outage.tone}`} role="status"><div><strong>{outage.title}</strong><span>{outage.body}</span></div><button className="button outline small-button" onClick={() => setPage('providers')}><Network size={14} /> Open provider pool</button></div>}<EndpointBar endpoint={endpoint} /><DashboardPage summary={summary} onManage={() => setPage('providers')} onTaskCreated={async () => { await refreshSummary(); notify('Task queued for execution.'); }} onViewAll={() => setPage('tasks')} onSelectTask={(id) => void openTask(id)} onApi={() => setPage('api')} /></>}
         {page === 'chat' && <ChatPage providers={providers} onManageProviders={() => setPage('providers')} />}
         {page === 'providers' && <ProviderPage providers={providers} refresh={refreshSummary} notify={notify} />}
         {page === 'tasks' && <TasksPage tasks={allTasks} refresh={async () => { await Promise.all([refreshTasks(), refreshSummary()]); }} onSelect={(id) => void openTask(id)} notify={notify} />}

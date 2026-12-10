@@ -91,7 +91,9 @@ describe('OpenAI-compatible adapter', () => {
 
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(String(url)).toBe('https://openrouter.ai/api/v1/chat/completions');
-    expect((init as RequestInit).redirect).toBe('error');
+    // redirects must be followed: 'error' turned a 301 from a provider edge
+    // into a bogus "unreachable endpoint" failure for every model.
+    expect((init as RequestInit).redirect).toBeUndefined();
     expect((init as RequestInit).method).toBe('POST');
   });
 
@@ -156,6 +158,70 @@ describe('OpenAI-compatible adapter', () => {
 
     expect((failure as ProviderError).status).toBeNull();
     expect((failure as ProviderError).message).not.toContain(openaiConnection.apiKey);
+    // the underlying cause must survive into the badge / task log
+    expect((failure as ProviderError).message).toContain('ENOTFOUND api.example.com');
+  });
+
+  it('surfaces the runtime cause instead of one opaque "unreachable" message', async () => {
+    stubFetch(async () => { throw new TypeError('Invalid value'); });
+
+    const failure = await adapter.complete(openaiConnection, { model: 'openrouter/free', messages })
+      .catch((error: unknown) => error);
+
+    expect((failure as ProviderError).message).toContain('Unable to reach the provider endpoint');
+    expect((failure as ProviderError).message).toContain('TypeError: Invalid value');
+  });
+
+  it('strips control characters, zero-width characters and a pasted Bearer prefix from the key', async () => {
+    const fetchMock = stubFetch(async () => jsonResponse(200, {
+      choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+    }));
+
+    await adapter.complete({ ...openaiConnection, apiKey: '  Bearer sk-test\r\n\u200B\u00A0 ' }, {
+      model: 'openrouter/free',
+      messages,
+    });
+
+    const headers = (fetchMock.mock.calls[0]![1] as RequestInit).headers as Record<string, string>;
+    expect(headers.authorization).toBe('Bearer sk-test');
+  });
+
+  it('accepts a base URL typed without a scheme and without a trailing slash', async () => {
+    const fetchMock = stubFetch(async () => jsonResponse(200, {
+      choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+    }));
+
+    await adapter.complete({ ...openaiConnection, baseUrl: 'api.groq.com/openai/v1/' }, {
+      model: 'openai/gpt-oss-120b',
+      messages,
+    });
+
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('https://api.groq.com/openai/v1/chat/completions');
+  });
+
+  it('fails fast with an actionable message when the connection has no usable key', async () => {
+    stubFetch(async () => jsonResponse(200, {}));
+
+    const failure = await adapter.complete({ ...openaiConnection, apiKey: '  \r\n ' }, {
+      model: 'openrouter/free',
+      messages,
+    }).catch((error: unknown) => error);
+
+    expect((failure as ProviderError).category).toBe('auth');
+    expect((failure as ProviderError).message).toContain('no usable API key');
+  });
+
+  it('retries once when the transport drops the connection', async () => {
+    let calls = 0;
+    const fetchMock = stubFetch(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('Network connection lost');
+      return jsonResponse(200, { choices: [{ message: { content: 'recovered' }, finish_reason: 'stop' }] });
+    });
+
+    await expect(adapter.complete(openaiConnection, { model: 'openrouter/free', messages }))
+      .resolves.toMatchObject({ content: 'recovered' });
+    expect(fetchMock.mock.calls).toHaveLength(2);
   });
 });
 
