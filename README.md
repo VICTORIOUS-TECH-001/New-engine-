@@ -252,6 +252,20 @@ Each provider model stores `health`, `status_message`, `last_error`, `failure_co
 
 Candidates are ordered circuit-breaker style: fewest recent failures first, then `auto-fast` by measured latency or `auto-reasoning` by reasoning-capable model IDs, then priority. **Reset** clears a single model's health and cooldown; **Add model** and **Remove** manage the roster inline; **Test connection** re-runs the live check.
 
+### Request budget (why a caller is never left hanging)
+
+`MODEL_TIMEOUT_MS` (default 30 000) bounds a single model attempt. `ROUTE_BUDGET_MS` (default 45 000) bounds the **whole** request across every failover hop, with a hard cap of 4 attempts. The remaining budget is handed to the next attempt as its timeout, and when it runs out the router answers immediately with:
+
+```json
+{ "error": { "code": "provider_pool_unavailable",
+             "message": "Every model tried failed. The router stopped after 2 attempts…",
+             "details": { "attempts": [ { "providerName": "Groq", "modelId": "llama-3.3-70b",
+                                          "status": "failed", "category": "timeout",
+                                          "reason": "Stuck / not responding (30s timeout)" } ] } } }
+```
+
+plus a `Retry-After` header. Before this existed, a pool of dead providers made one request run for minutes, so callers with a 30–60 s client timeout reported *their own* timeout ("did not respond in time") and the real reason was never seen. Clients that read `error.details.attempts` can now display which providers were tried and why each one failed.
+
 ## Exhaustion alerts (email)
 
 When every eligible model is exhausted or failing, the router notifies the administrator (default `hillarymmaka@gmail.com`) with the full per-model breakdown. Delivery uses the first configured channel:

@@ -354,4 +354,69 @@ describe('runRoutedCompletion failover', () => {
       .rejects.toMatchObject({ status: 503, code: 'credential_vault_unavailable' });
     expect(mocks.complete).not.toHaveBeenCalled();
   });
+
+  it('caps one request at four failover attempts and reports every attempt', async () => {
+    const rows: Row[] = Array.from({ length: 6 }, (_, index) => ({
+      connection: connectionFixture({ id: `conn-${index}`, providerKey: `provider-${index}`, name: `Provider ${index}` }),
+      model: modelFixture({ id: `model-${index}`, connectionId: `conn-${index}`, modelId: `model-${index}`, priority: index }),
+    }));
+    const { db } = createFakeDb(rows);
+    mocks.complete.mockRejectedValue(new ProviderError('Unable to reach the provider endpoint (TypeError: Invalid value).', null));
+
+    const failure = await runRoutedCompletion(db, environment, { modelAlias: 'auto', messages }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ProviderPoolError);
+    expect(mocks.complete).toHaveBeenCalledTimes(4);
+    const details = (failure as ProviderPoolError).details as { attempts: unknown[] };
+    expect(details.attempts).toHaveLength(4);
+  });
+
+  it('stops walking the pool once the request budget is spent so the caller is not left hanging', async () => {
+    const rows: Row[] = Array.from({ length: 4 }, (_, index) => ({
+      connection: connectionFixture({ id: `conn-${index}`, providerKey: `provider-${index}`, name: `Provider ${index}` }),
+      model: modelFixture({ id: `model-${index}`, connectionId: `conn-${index}`, modelId: `model-${index}`, priority: index }),
+    }));
+    const { db } = createFakeDb(rows);
+
+    let clock = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    mocks.complete.mockImplementation(async () => {
+      clock += 7_000; // this hop alone consumes the whole 6 s budget
+      throw new ProviderError('Unable to reach the provider endpoint (getaddrinfo ENOTFOUND api.example.com).', null);
+    });
+
+    const failure = await runRoutedCompletion(db, { ...environment, ROUTE_BUDGET_MS: '6000' }, { modelAlias: 'auto', messages })
+      .catch((error: unknown) => error);
+    nowSpy.mockRestore();
+
+    expect(failure).toBeInstanceOf(ProviderPoolError);
+    expect(mocks.complete).toHaveBeenCalledTimes(1);
+    expect((failure as ProviderPoolError).message).toMatch(/request budget/u);
+    expect((failure as ProviderPoolError).retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it('hands the remaining budget to the last attempt instead of a fixed 30s timeout', async () => {
+    const rows: Row[] = [
+      { connection: connectionFixture({ id: 'conn-a' }), model: modelFixture({ id: 'model-a', modelId: 'first', priority: 1 }) },
+      { connection: connectionFixture({ id: 'conn-b' }), model: modelFixture({ id: 'model-b', modelId: 'second', priority: 2 }) },
+    ];
+    const { db } = createFakeDb(rows);
+
+    let clock = 2_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    mocks.complete
+      .mockImplementationOnce(async () => {
+        clock += 10_000;
+        throw new ProviderError('Server error', 500);
+      })
+      .mockResolvedValueOnce({ ...completion('Second model answered.'), model: 'second' });
+
+    const result = await runRoutedCompletion(db, { ...environment, ROUTE_BUDGET_MS: '20000', MODEL_TIMEOUT_MS: '30000' }, { modelAlias: 'auto', messages });
+    nowSpy.mockRestore();
+
+    expect(result.modelId).toBe('second');
+    const secondCallTimeout = (mocks.complete.mock.calls[1]?.[1] as { timeoutMs: number }).timeoutMs;
+    expect(secondCallTimeout).toBeLessThan(30_000);
+    expect(secondCallTimeout).toBeGreaterThanOrEqual(6_000);
+  });
 });
