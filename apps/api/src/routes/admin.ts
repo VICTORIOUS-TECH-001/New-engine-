@@ -10,6 +10,7 @@ import { adminAlerts, apiClients, apiRequests, auditLogs, providerConnections, p
 import { isEmailAlertConfigured, resolveAdminAlertEmail, resolveModelTimeoutMs, type RuntimeEnv } from '../env.js';
 import { availableAdapters, getProviderAdapter } from '../providers/registry.js';
 import { classifyProviderFailure, describeModelIssue, ProviderError } from '../providers/types.js';
+import { describeFetchFailure, normaliseBaseUrl, sanitiseApiKey } from '../providers/transport.js';
 import { HttpError } from '../utils/errors.js';
 import { validateProviderBaseUrl } from '../utils/provider-url.js';
 import { createId, randomSecret } from '../utils/id.js';
@@ -446,6 +447,70 @@ admin.get('/summary', async (c) => {
 });
 
 admin.get('/providers', async (c) => c.json({ providers: await providerList(getDatabase(c.env)) }));
+
+/**
+ * Raw transport probe.
+ *
+ * "Unable to reach the provider endpoint" covers DNS failures, an invalid base
+ * URL, a key that contains an illegal header byte, a TLS or same-zone refusal,
+ * and platform subrequest limits. This endpoint performs exactly one plain GET
+ * against the provider without touching health, cooldowns or usage, and reports
+ * what actually happened — the fastest way to tell a broken key from a broken
+ * network. Open it in the browser while signed in.
+ */
+admin.get('/providers/:id/diagnose', async (c) => {
+  const db = getDatabase(c.env);
+  const [connection] = await db
+    .select()
+    .from(providerConnections)
+    .where(eq(providerConnections.id, c.req.param('id')))
+    .limit(1);
+  if (!connection) throw new HttpError(404, 'Provider connection not found.', 'provider_not_found');
+
+  const root = normaliseBaseUrl(connection.baseUrl);
+  if (!root) return c.json({ ok: false, error: 'This connection has no base URL.', url: null });
+  const url = connection.adapter === 'gemini' ? root : `${root}/models`;
+  const encryptionKey = c.env.CREDENTIAL_ENCRYPTION_KEY;
+  if (!encryptionKey) throw new HttpError(503, 'Provider credential encryption is not configured.', 'credential_vault_unavailable');
+
+  const startedAt = Date.now();
+  try {
+    const apiKey = sanitiseApiKey(await decryptCredential(connection.encryptedApiKey, encryptionKey));
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: connection.adapter === 'gemini'
+        ? { 'x-goog-api-key': apiKey, accept: 'application/json' }
+        : { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+      signal: AbortSignal.timeout(12_000),
+    });
+    const body = (await response.text()).slice(0, 300);
+    return c.json({
+      provider: connection.name,
+      url,
+      reachable: true,
+      ok: response.ok,
+      status: response.status,
+      latencyMs: Date.now() - startedAt,
+      hint: !response.ok && [401, 403].includes(response.status)
+        ? 'The host answered but rejected the key — re-paste the key or rotate it.'
+        : !response.ok
+          ? 'The host answered with an error status; the endpoint is fine, the request is not.'
+          : 'Host answered successfully. A chat failure now points at the model ID, not the network.',
+      body,
+    });
+  } catch (error) {
+    return c.json({
+      provider: connection.name,
+      url,
+      reachable: false,
+      ok: false,
+      status: null,
+      latencyMs: Date.now() - startedAt,
+      error: describeFetchFailure(error),
+      hint: 'No HTTP response was received. Check the base URL, DNS/region, and that the key has no hidden characters.',
+    });
+  }
+});
 
 admin.post('/providers', async (c) => {
   const db = getDatabase(c.env);
