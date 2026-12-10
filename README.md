@@ -323,6 +323,17 @@ Or paste the SQL into the Neon SQL Editor (`apps/api/migrations/`, oldest first)
 4. creates `admin_alerts` plus its deduplication indexes;
 5. records the migration version in `schema_migrations`.
 
+### Revoking client keys and issuing a new one
+
+`scripts/sql/reset-and-reissue-keys.sql` holds the copy-paste SQL for the Neon SQL Editor, in escalating order:
+
+- **A — revoke only.** `DELETE FROM api_clients;` Keys stop working immediately (401); usage history is kept with `client_id = NULL`.
+- **B — fresh start (recommended).** Revokes keys and clears tasks, attempts, checkpoints, events, requests, usage, alerts and audit rows. Provider pool and upstream keys are untouched.
+- **C — full wipe (destructive).** `TRUNCATE ... CASCADE` over every table including `provider_connections` / `provider_models`; every provider and upstream key must be re-added afterwards.
+- **D — issue a new Fire Counsel key from SQL.** `api_clients.key_hash` is `sha256_hex(raw_key)`, so a key minted in SQL is only valid if you hash the exact string you hand to Fire Counsel. Run `D1` (shows the plaintext key), then `D2` with that value pasted over `PASTE_KEY_HERE`. `pgcrypto` provides `digest()`.
+
+The dashboard alternative (**API Access → Create key**) is equivalent and simpler: it generates `vst_…`, stores the hash and shows the key once, with `unlimited` forced on for any client named "Fire Counsel".
+
 ## Provider setup
 
 The admin UI includes convenient presets for common services, but exact free-tier access, model identifiers, rate limits, and terms can change. Select the adapter and enter the model IDs available on the account you control. Use **OpenAI-compatible API** for compatible endpoints (including custom/free APIs not listed in the presets) or **Google Gemini API** for Gemini's native API. Adding another provider family requires implementing the small `ProviderAdapter` interface in `apps/api/src/providers/`.
