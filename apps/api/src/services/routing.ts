@@ -2,7 +2,7 @@ import { and, eq, inArray, isNull, lt, ne, or } from 'drizzle-orm';
 import { decryptCredential } from '../auth/credential-vault.js';
 import type { Database } from '../db/client.js';
 import { providerConnections, providerModels, taskAttempts, usageRecords } from '../db/schema.js';
-import { resolveModelTimeoutMs, type RuntimeEnv } from '../env.js';
+import { MAX_ROUTE_ATTEMPTS, MIN_ATTEMPT_MS, resolveModelTimeoutMs, resolveRouteBudgetMs, type RuntimeEnv } from '../env.js';
 import {
   classifyProviderFailure,
   describeModelIssue,
@@ -23,8 +23,12 @@ export class ProviderPoolError extends HttpError {
     message: string,
     public readonly retryAfterSeconds = 30,
     public readonly noEligibleCandidates = false,
+    attempts: AttemptedRouteSummary[] = [],
   ) {
-    super(503, message, 'provider_pool_unavailable');
+    // `details` reaches the HTTP client through the app error handler, so a
+    // caller (Fire Counsel) can show "4 providers tried, all unreachable"
+    // instead of an opaque timeout.
+    super(503, message, 'provider_pool_unavailable', attempts.length ? { attempts } : undefined);
     this.name = 'ProviderPoolError';
   }
 }
@@ -168,6 +172,9 @@ export async function runRoutedCompletion(
   const now = new Date();
   const allowPaid = env.ALLOW_PAID_PROVIDERS === 'true';
   const timeoutMs = resolveModelTimeoutMs(env, options.timeoutMs);
+  const budgetMs = resolveRouteBudgetMs(env);
+  const deadline = Date.now() + budgetMs;
+  let budgetExhausted = false;
 
   const conditions = [
     eq(providerConnections.enabled, true),
@@ -202,6 +209,15 @@ export async function runRoutedCompletion(
       });
     }
     const relayOnly = Boolean(options.skipConnectionIds?.size);
+    const attempts: AttemptedRouteSummary[] = details.slice(0, 8).map((detail) => ({
+      providerKey: detail.providerKey,
+      providerName: detail.providerName,
+      modelId: detail.modelId,
+      status: 'failed',
+      category: detail.health === 'invalid' ? 'auth' : undefined,
+      reason: `Skipped — ${detail.statusMessage}`.slice(0, 160),
+      latencyMs: 0,
+    }));
     throw new ProviderPoolError(
       relayOnly
         ? 'No alternate model is currently eligible for this relay hop. Add another provider or model in Provider Pool.'
@@ -210,6 +226,7 @@ export async function runRoutedCompletion(
           : 'No enabled model is currently configured for this route. Add a provider/model in Provider Pool.',
       secondsUntil(soonest),
       true,
+      attempts,
     );
   }
 
@@ -223,6 +240,18 @@ export async function runRoutedCompletion(
   const exhaustedDetails: ExhaustedModelDetail[] = [];
 
   for (const candidate of candidates) {
+    // Hard budget: the caller's HTTP client frequently gives up after 30-60s, so
+    // we must answer before that instead of walking a long pool of dead models.
+    if (attemptedRoutes.length >= MAX_ROUTE_ATTEMPTS) {
+      budgetExhausted = true;
+      break;
+    }
+    const remainingMs = deadline - Date.now();
+    if (attemptedRoutes.length > 0 && remainingMs < MIN_ATTEMPT_MS) {
+      budgetExhausted = true;
+      break;
+    }
+    const attemptTimeoutMs = Math.max(MIN_ATTEMPT_MS, Math.min(timeoutMs, remainingMs));
     const startedAt = Date.now();
     let completion: Awaited<ReturnType<ReturnType<typeof getProviderAdapter>['complete']>>;
     try {
@@ -239,7 +268,7 @@ export async function runRoutedCompletion(
         messages: options.messages,
         temperature: options.temperature,
         maxTokens: options.maxTokens ?? 2048,
-        timeoutMs,
+        timeoutMs: attemptTimeoutMs,
       });
     } catch (error) {
       const latencyMs = Date.now() - startedAt;
@@ -467,8 +496,19 @@ export async function runRoutedCompletion(
     });
   }
 
+  if (budgetExhausted) {
+    throw new ProviderPoolError(
+      `Every model tried failed. The router stopped after ${attemptedRoutes.length} attempt${attemptedRoutes.length === 1 ? '' : 's'} to stay inside its ${Math.round(budgetMs / 1000)}s request budget, so the caller receives this error instead of a client-side timeout. Check the per-model reasons in Provider Pool.`,
+      lastRetryAfter ?? 30,
+      false,
+      attemptedRoutes,
+    );
+  }
+
   throw new ProviderPoolError(
     'All AI models in your router have reached their limit or failed to respond. An alert has been sent to the administrator.',
     lastRetryAfter ?? 30,
+    false,
+    attemptedRoutes,
   );
 }
